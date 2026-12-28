@@ -335,8 +335,8 @@ void test_wav_io_and_c_api() {
     // 2. extern "C" ABI v2 full lifecycle, runtime setters, stems & preset metadata.
     VT_CHECK(vt_api_version() == VT_API_VERSION);
     VT_CHECK(vt_version() != nullptr);
-    VT_CHECK(std::string(vt_version()) == "0.4.0");
-    VT_CHECK(vt_preset_count() >= 14);
+    VT_CHECK(std::string(vt_version()) == "1.0.0");
+    VT_CHECK(vt_preset_count() >= 15);
     VT_CHECK(vt_preset_name(0) != nullptr && vt_preset_description(0) != nullptr);
 
     vt_config_t ccfg{};
@@ -401,11 +401,38 @@ void test_wav_io_and_c_api() {
 void test_v040_dsp_regressions() {
     constexpr float fs = 48000.0f;
 
-    // 1. scat preset enables breath_bypass by default.
+    // 1. scat & whisper-tonal presets enable breath_bypass by default; whisper-tonal is tonal-only.
     {
         vt::EngineConfig cfg{};
         VT_CHECK(vt::apply_preset("scat", cfg));
         VT_CHECK_MSG(cfg.breath_bypass, "Expected scat preset to enable breath_bypass by default");
+        VT_CHECK(vt::apply_preset("whisper-tonal", cfg));
+        VT_CHECK_MSG(cfg.tonal_only && cfg.breath_bypass && cfg.sub_level == 0.0f,
+                     "Expected whisper-tonal preset to be tonal-only with breath_bypass and sub=0");
+    }
+
+    // 1b. Sub-70 Hz fast lock (55 Hz bass locks well before 35 ms full 32 Hz buffer fill)
+    // and rough voicing_d_prime_exit scaling for cold-start vocal fry.
+    {
+        vt::EngineConfig cfg{};
+        cfg.sample_rate = fs;
+        cfg.min_f0_hz = 32.0f;
+        cfg.tonal_only = true;
+        cfg.voicing_d_prime_exit = 0.45f;
+        vt::TransducerEngine eng;
+        eng.configure(cfg);
+        int first_voiced = -1;
+        for (size_t i = 0; i < static_cast<size_t>(0.08f * fs); ++i) {
+            const float env = 0.45f * std::min(1.0f, static_cast<float>(i) / 240.0f);
+            (void)eng.process_sample(env * std::sin(vt::kTwoPi * 55.0f * static_cast<float>(i) / fs));
+            if (first_voiced < 0 && eng.last_tonal().voiced) {
+                first_voiced = static_cast<int>(i);
+            }
+        }
+        const float lock_ms = (first_voiced >= 0) ? (1000.0f * static_cast<float>(first_voiced) / fs) : 999.0f;
+        std::printf("  [FastLock 55Hz] locked at %.2f ms (f0=%.2f Hz)\n", lock_ms, eng.last_tonal().f0_hz);
+        VT_CHECK_MSG(first_voiced >= 0 && lock_ms < 32.0f,
+                     "Sub-70 Hz fast lock too slow (first_voiced=%d, %.2f ms)", first_voiced, lock_ms);
     }
 
     // 2. Sub-octave (-1 oct) fade below ~28 Hz: 35 Hz lip roll (sub = 17.5 Hz) must not dump sub-audible rumble.

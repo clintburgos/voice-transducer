@@ -100,7 +100,8 @@ void print_hotkey_help(std::ostream& os) {
        << "  - / = (+) : input gain -3 / +3 dB\n"
        << "  s / S     : sub-octave level -0.1 / +0.1\n"
        << "  k / K     : percussion bus level -0.1 / +0.1\n"
-       << "  l / L     : tonal bus level -0.1 / +0.1\n"
+       << "  u / U     : tonal bus level -0.1 / +0.1\n"
+       << "  l / L     : toggle lock-timbre (preserve voice/formants/levels across presets)\n"
        << "  f / F     : formant shift -1 / +1 semitone\n"
        << "  r / R     : resonator Q -0.2 / +0.2\n"
        << "  d / D     : drone level -0.05 / +0.05\n"
@@ -129,10 +130,10 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --no-primary-out            Aux output only (alias: --aux-only; avoids DAW comb filtering)\n"
        << "  --midi-only                 Run trackers + --midi-out without any audio output bus\n"
        << "  --exact                     Require exact device name match (no substring fallback)\n"
-       << "  --in-ch <1..N>              Capture only 1-based input channel (default: mono average)\n"
+       << "  --in-ch <1..N|0|all>        Capture channel (default: Ch 1 on multi-ch; 0/all downmixes)\n"
        << "  --out-ch <1..N>             Start primary stereo output at 1-based channel pair (default: 1)\n"
        << "  --stems                     Aux outputs stems starting at --stem-start-ch\n"
-       << "  --stem-layout <layout>      stereo12 (default), mono6, or compact4 (kick/snare/hat/tonal)\n"
+       << "  --stem-layout <layout>      stereo12 (default), stereo8, mono6, or compact4\n"
        << "  --stem-start-ch <1..N>      Starting channel for stems (default: 1)\n"
        << "  --buffer <frames>           Requested AUHAL buffer frames [32..512] (default: 64)\n"
        << "  --sr <hz|auto>              Sample rate [44100|48000|88200|96000|176400|192000|auto]\n"
@@ -174,6 +175,7 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --drone-level <0..1>        Tonic Sa/Pa drone level (default: 0.0)\n"
        << "  --kick-hz / --kick-decay / --snare-hz / --snare-decay / --hat-decay\n"
        << "  --start-bypassed            Begin in bypassed state\n"
+       << "  --lock-timbre               Preserve voice/formants/levels when switching presets\n"
        << "  --bypass-mode <dry|mute>    dry=pass post-gain/gate dry, mute=silence wet output\n\n"
        << "MIDI, Control & Telemetry:\n"
        << "  --midi-out <virtual|substr> Emit drum notes + tonal pitch/CC via CoreMIDI\n"
@@ -186,12 +188,13 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --midi-kick / --midi-snare / --midi-hat <0..127>\n"
        << "  --bypass-cc <0..127>        CC controlling bypass (default: 64)\n"
        << "  --bypass-cc-mode <toggle|hold> Edge-toggle (default) or level-hold sustain pedal\n"
+       << "  --bypass-note <0..127>      Note-On footswitch toggling bypass (default: off)\n"
        << "  --dry-cc / --perc-mute-cc / --tonal-mute-cc / --sub-cc / --drone-hz-cc <0..127>\n"
        << "  --kick-hz-cc / --kick-decay-cc / --snare-hz-cc / --snare-decay-cc / --hat-decay-cc\n"
        << "  --perc-thresh-cc / --kick-thresh-cc / --snare-thresh-cc / --hat-thresh-cc <0..127>\n"
        << "  --formant-shift-cc / --resonator-q-cc / --voice-cc <0..127>\n"
        << "  --meter                     Show opt-in 10 Hz single-line VU/pitch/trigger meter\n"
-       << "  --hotkeys                   Live keys (m/Space p t b v ,/. [/] -/= s/S k/K l/L f/F r/R d/D {/} ?=status h=help q=quit)\n"
+       << "  --hotkeys                   Live keys (m/Space p t b v ,/. [/] -/= s/S k/K u/U l/L f/F r/R d/D {/} ?=status h=help q=quit)\n"
        << "  --ready-chime               Play brief C5 chime on initial audio engine start\n"
        << "  --profile <name>            Load ~/.config/voice-transducer/<name>.cfg\n"
        << "  --save-profile <name>       Save current options as ~/.config/voice-transducer/<name>.cfg\n\n"
@@ -201,6 +204,7 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --offline-stems <prefix>    Write <prefix>_{mix,kick,snare,hat,tonal,dry}.wav\n"
        << "  --dump-features <out.csv>   Export strictly uniform-hop tracking features CSV in offline mode\n"
        << "  --dump-events               Also emit extra CSV rows at drum trigger / tonal onset samples\n"
+       << "  --hop-ms <ms>               CSV uniform hop period in ms (default: 5.0)\n"
        << "  --record <out.wav>          Record live stereo output to WAV via lock-free ring\n";
 }
 
@@ -283,6 +287,7 @@ struct CliOptions {
     bool midi_only = false;
     bool exact_device = false;
     uint32_t in_ch = 0;
+    bool in_ch_explicit = false;
     uint32_t out_ch = 1;
     uint32_t stem_start_ch = 1;
     bool stems = false;
@@ -319,6 +324,7 @@ struct CliOptions {
     uint32_t midi_hat = 42;
     uint32_t bypass_cc = 64;
     bool bypass_cc_toggle = true;
+    uint32_t bypass_note = 200;  // >= 128 = disabled
     uint32_t dry_cc = 1;
     uint32_t perc_mute_cc = 65;
     uint32_t tonal_mute_cc = 66;
@@ -340,12 +346,14 @@ struct CliOptions {
     bool meter = false;
     bool hotkeys = false;
     bool ready_chime = false;
+    bool lock_timbre = false;
 
     std::string offline_in;
     std::string offline_out;
     std::string offline_stems;
     std::string dump_features;
     bool dump_events = false;
+    float hop_ms = 5.0f;
     std::string record_wav;
 };
 
@@ -388,12 +396,17 @@ bool load_profile(const std::string& name, CliOptions& opts, std::string& err) {
         else if (k == "no_primary_out") opts.no_primary_out = (v == "1");
         else if (k == "midi_only") opts.midi_only = (v == "1");
         else if (k == "exact") opts.exact_device = (v == "1");
-        else if (k == "in_ch" && parse_uint32_strict(v, u)) opts.in_ch = u;
+        else if (k == "in_ch") {
+            opts.in_ch_explicit = true;
+            if (v == "all" || v == "0") opts.in_ch = 0;
+            else if (parse_uint32_strict(v, u)) opts.in_ch = u;
+        }
         else if (k == "out_ch" && parse_uint32_strict(v, u) && u >= 1) opts.out_ch = u;
         else if (k == "stem_start_ch" && parse_uint32_strict(v, u) && u >= 1) opts.stem_start_ch = u;
         else if (k == "stem_layout") {
             if (v == "mono6") opts.stem_layout = vt::StemLayout::Mono6;
             else if (v == "compact4") opts.stem_layout = vt::StemLayout::Compact4;
+            else if (v == "stereo8") opts.stem_layout = vt::StemLayout::Stereo8;
             else opts.stem_layout = vt::StemLayout::Stereo12;
         }
         else if (k == "watchdog_ms" && parse_uint32_strict(v, u)) opts.watchdog_ms = u;
@@ -451,6 +464,8 @@ bool load_profile(const std::string& name, CliOptions& opts, std::string& err) {
         else if (k == "midi_hat" && parse_uint32_strict(v, u) && u <= 127) opts.midi_hat = u;
         else if (k == "bypass_cc" && parse_uint32_strict(v, u) && u <= 127) opts.bypass_cc = u;
         else if (k == "bypass_cc_mode") opts.bypass_cc_toggle = (v != "hold");
+        else if (k == "bypass_note" && parse_uint32_strict(v, u) && u <= 127) opts.bypass_note = u;
+        else if (k == "lock_timbre") opts.lock_timbre = (v == "1");
         else if (k == "dry_cc" && parse_uint32_strict(v, u) && u <= 127) opts.dry_cc = u;
         else if (k == "perc_mute_cc" && parse_uint32_strict(v, u) && u <= 127) opts.perc_mute_cc = u;
         else if (k == "tonal_mute_cc" && parse_uint32_strict(v, u) && u <= 127) opts.tonal_mute_cc = u;
@@ -500,7 +515,7 @@ bool save_profile(const std::string& name, const CliOptions& opts, std::string& 
         << "in_ch=" << opts.in_ch << "\n"
         << "out_ch=" << opts.out_ch << "\n"
         << "stem_start_ch=" << opts.stem_start_ch << "\n"
-        << "stem_layout=" << (opts.stem_layout == vt::StemLayout::Compact4 ? "compact4" : (opts.stem_layout == vt::StemLayout::Mono6 ? "mono6" : "stereo12")) << "\n"
+        << "stem_layout=" << (opts.stem_layout == vt::StemLayout::Compact4 ? "compact4" : (opts.stem_layout == vt::StemLayout::Stereo8 ? "stereo8" : (opts.stem_layout == vt::StemLayout::Mono6 ? "mono6" : "stereo12"))) << "\n"
         << "watchdog_ms=" << opts.watchdog_ms << "\n"
         << "buffer=" << opts.buffer_frames << "\n"
         << "sr=" << opts.sample_rate << "\n"
@@ -554,6 +569,8 @@ bool save_profile(const std::string& name, const CliOptions& opts, std::string& 
         << "midi_hat=" << opts.midi_hat << "\n"
         << "bypass_cc=" << opts.bypass_cc << "\n"
         << "bypass_cc_mode=" << (opts.bypass_cc_toggle ? "toggle" : "hold") << "\n"
+        << "bypass_note=" << opts.bypass_note << "\n"
+        << "lock_timbre=" << (opts.lock_timbre ? 1 : 0) << "\n"
         << "dry_cc=" << opts.dry_cc << "\n"
         << "perc_mute_cc=" << opts.perc_mute_cc << "\n"
         << "tonal_mute_cc=" << opts.tonal_mute_cc << "\n"
@@ -659,16 +676,31 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--no-primary-out" || arg == "--aux-only") opts.no_primary_out = true;
         else if (arg == "--midi-only") { opts.midi_only = true; opts.no_primary_out = true; }
         else if (arg == "--exact") opts.exact_device = true;
-        else if (arg == "--in-ch" || arg == "--in-channel") { if (!parse_ranged_u32("--in-ch", 1, 128, opts.in_ch)) return false; }
+        else if (arg == "--in-ch" || arg == "--in-channel") {
+            std::string v;
+            if (!need_value("--in-ch", v)) return false;
+            opts.in_ch_explicit = true;
+            if (v == "all" || v == "0") {
+                opts.in_ch = 0;
+            } else {
+                uint32_t u = 0;
+                if (!parse_uint32_strict(v, u) || u < 1 || u > 128) {
+                    err = "Invalid --in-ch value '" + v + "': expected 0, all, or integer in [1, 128]";
+                    return false;
+                }
+                opts.in_ch = u;
+            }
+        }
         else if (arg == "--out-ch") { if (!parse_ranged_u32("--out-ch", 1, 127, opts.out_ch)) return false; }
         else if (arg == "--stem-start-ch") { if (!parse_ranged_u32("--stem-start-ch", 1, 128, opts.stem_start_ch)) return false; }
         else if (arg == "--stem-layout") {
             std::string v;
             if (!need_value("--stem-layout", v)) return false;
             if (v == "stereo12") opts.stem_layout = vt::StemLayout::Stereo12;
+            else if (v == "stereo8") opts.stem_layout = vt::StemLayout::Stereo8;
             else if (v == "mono6") opts.stem_layout = vt::StemLayout::Mono6;
             else if (v == "compact4") opts.stem_layout = vt::StemLayout::Compact4;
-            else { err = "Invalid --stem-layout '" + v + "': expected stereo12, mono6, or compact4"; return false; }
+            else { err = "Invalid --stem-layout '" + v + "': expected stereo12, stereo8, mono6, or compact4"; return false; }
         }
         else if (arg == "--stems") opts.stems = true;
         else if (arg == "--watchdog-ms") { if (!parse_ranged_u32("--watchdog-ms", 250, 10000, opts.watchdog_ms)) return false; }
@@ -732,6 +764,7 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--no-duck") opts.dsp.allow_overlap = true;
         else if (arg == "--breath-bypass") opts.dsp.breath_bypass = true;
         else if (arg == "--start-bypassed") opts.dsp.bypass = true;
+        else if (arg == "--lock-timbre") opts.lock_timbre = true;
         else if (arg == "--bypass-mode") {
             std::string v;
             if (!need_value("--bypass-mode", v)) return false;
@@ -783,6 +816,7 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--midi-snare") { if (!parse_ranged_u32("--midi-snare", 0, 127, opts.midi_snare)) return false; }
         else if (arg == "--midi-hat") { if (!parse_ranged_u32("--midi-hat", 0, 127, opts.midi_hat)) return false; }
         else if (arg == "--bypass-cc") { if (!parse_ranged_u32("--bypass-cc", 0, 127, opts.bypass_cc)) return false; }
+        else if (arg == "--bypass-note") { if (!parse_ranged_u32("--bypass-note", 0, 127, opts.bypass_note)) return false; }
         else if (arg == "--bypass-cc-mode") {
             std::string v;
             if (!need_value("--bypass-cc-mode", v)) return false;
@@ -815,6 +849,7 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--offline-stems") { if (!need_value("--offline-stems", opts.offline_stems)) return false; }
         else if (arg == "--dump-features") { if (!need_value("--dump-features", opts.dump_features)) return false; }
         else if (arg == "--dump-events") opts.dump_events = true;
+        else if (arg == "--hop-ms") { if (!parse_ranged_double("--hop-ms", 0.5, 500.0, opts.hop_ms)) return false; }
         else if (arg == "--record") { if (!need_value("--record", opts.record_wav)) return false; }
         else { err = "Unknown argument: " + arg; return false; }
     }
@@ -896,7 +931,7 @@ int run_offline(const CliOptions& opts) {
         csv << "sample,time_s,is_event,drum,perc_vel,suppress_tonal,voiced,new_onset,f0_hz,d_prime_min,gate_gain,env,accent,noisiness,f1_hz,f2_hz\n";
     }
 
-    const size_t hop = std::max<size_t>(1, in_wav.sample_rate / 200);
+    const size_t hop = std::max<size_t>(1, static_cast<size_t>(std::lround(in_wav.sample_rate * (opts.hop_ms * 0.001f))));
     uint64_t kicks = 0, snares = 0, hats = 0;
     for (size_t i = 0; i < n; ++i) {
         vt::StemOutputs st{};
@@ -1183,10 +1218,14 @@ int main(int argc, char* argv[]) {
     const std::string resolved_in_name = in_dev->name;
     const std::string resolved_out_name = out_dev.has_value() ? out_dev->name : "";
     const std::string resolved_aux_name = aux_dev.has_value() ? aux_dev->name : "";
-    if (opts.in_ch == 0 && in_dev->input_channels > 2) {
+    if (!opts.in_ch_explicit && in_dev->input_channels >= 2) {
+        opts.in_ch = 1;  // Smart default: isolate vocal mic on Channel 1 instead of summing all channels.
+        std::cerr << "Info: Defaulting capture to Channel 1 on '" << in_dev->name
+                  << "' (" << in_dev->input_channels << "ch). Pass --in-ch 0 (or all) to downmix.\n";
+    } else if (opts.in_ch == 0 && in_dev->input_channels > 2) {
         std::cerr << "Warning: Mono-summing " << in_dev->input_channels
                   << " input channels on '" << in_dev->name
-                  << "' because --in-ch was omitted. Pass --in-ch <1.."
+                  << "' (--in-ch all). Pass --in-ch <1.."
                   << in_dev->input_channels << "> to isolate your vocal mic.\n";
     }
     if (opts.in_query.empty() && looks_like_webcam_or_virtual(in_dev->name)) {
@@ -1206,7 +1245,9 @@ int main(int argc, char* argv[]) {
 
     const uint32_t stem_ch_count = (opts.stem_layout == vt::StemLayout::Compact4)
                                        ? 4u
-                                       : ((opts.stem_layout == vt::StemLayout::Mono6) ? 6u : 12u);
+                                       : ((opts.stem_layout == vt::StemLayout::Mono6)
+                                              ? 6u
+                                              : ((opts.stem_layout == vt::StemLayout::Stereo8) ? 8u : 12u));
     if (opts.stems && !aux_dev.has_value()) {
         std::cerr << "Warning: --stems only routes to --aux-out (e.g. --aux-out \"BlackHole 16ch\"); ignored without --aux-out.\n";
     } else if (opts.stems && aux_dev.has_value() && aux_dev->output_channels < opts.stem_start_ch + stem_ch_count - 1) {
@@ -1265,6 +1306,7 @@ int main(int argc, char* argv[]) {
     }
 
     std::atomic<bool> live_bypass{opts.dsp.bypass};
+    std::atomic<bool> live_lock_timbre{opts.lock_timbre};
     std::atomic<bool> prev_bypass_pedal_high{false};
     std::atomic<bool> live_perc_mute{opts.dsp.perc_mute};
     std::atomic<bool> live_tonal_mute{opts.dsp.tonal_mute};
@@ -1305,6 +1347,18 @@ int main(int argc, char* argv[]) {
         live_preset_idx.store(idx, std::memory_order_relaxed);
         vt::EngineConfig pc = opts.dsp;
         vt::apply_preset(preset_list[static_cast<size_t>(idx)].name, pc);
+        if (live_lock_timbre.load(std::memory_order_relaxed)) {
+            // Preserve user's active voice, formant/Q/breath/sub, drone, dry mix, and bus levels.
+            pc.voice = static_cast<vt::SynthVoice>(live_voice.load(std::memory_order_relaxed));
+            pc.formant_shift = std::pow(2.0f, live_formant_st.load(std::memory_order_relaxed) / 12.0f);
+            pc.resonator_q_scale = live_q_scale.load(std::memory_order_relaxed);
+            pc.sub_level = live_sub_level.load(std::memory_order_relaxed);
+            pc.dry_mix = live_dry.load(std::memory_order_relaxed);
+            pc.perc_level = live_perc_level.load(std::memory_order_relaxed);
+            pc.tonal_level = live_tonal_level.load(std::memory_order_relaxed);
+            pc.drone_hz = live_drone_hz.load(std::memory_order_relaxed);
+            pc.drone_level = live_drone_level.load(std::memory_order_relaxed);
+        }
         engine.apply_preset_config_rt(pc);
         live_dry.store(pc.dry_mix, std::memory_order_relaxed);
         live_voice.store(static_cast<int>(pc.voice), std::memory_order_relaxed);
@@ -1332,8 +1386,13 @@ int main(int argc, char* argv[]) {
         live_hat_decay.store(pc.hat_decay_ms, std::memory_order_relaxed);
         live_formant_st.store(12.0f * std::log2(std::max(0.5f, pc.formant_shift)), std::memory_order_relaxed);
         live_q_scale.store(pc.resonator_q_scale, std::memory_order_relaxed);
-        if (!opts.meter) {
+        if (opts.meter) {
+            std::cout << "\r\033[KPreset: " << preset_list[static_cast<size_t>(idx)].name
+                      << (live_lock_timbre.load(std::memory_order_relaxed) ? " [TIMBRE LOCK]" : "")
+                      << "\n" << std::flush;
+        } else {
             std::cout << "Preset: " << preset_list[static_cast<size_t>(idx)].name
+                      << (live_lock_timbre.load(std::memory_order_relaxed) ? " [TIMBRE LOCK]" : "")
                       << " — " << preset_list[static_cast<size_t>(idx)].description << "\n" << std::flush;
         }
     };
@@ -1433,7 +1492,17 @@ int main(int argc, char* argv[]) {
             }
             if (prog < preset_list.size()) apply_preset_index(static_cast<int>(prog));
         };
-        if (!midi.start_input(*opts.midi_in_target, on_cc, midi_err, on_pc)) {
+        auto on_note = [&](uint8_t ch, uint8_t note, uint8_t /*vel*/) {
+            if (opts.midi_in_ch != 0 && static_cast<uint32_t>(ch + 1) != opts.midi_in_ch) {
+                return;
+            }
+            if (opts.bypass_note < 128 && note == opts.bypass_note) {
+                const bool next = !live_bypass.load(std::memory_order_relaxed);
+                live_bypass.store(next, std::memory_order_relaxed);
+                engine.set_bypass(next);
+            }
+        };
+        if (!midi.start_input(*opts.midi_in_target, on_cc, midi_err, on_pc, on_note)) {
             std::cerr << "Error: " << midi_err << "\n";
             return 1;
         }
@@ -1520,6 +1589,8 @@ int main(int argc, char* argv[]) {
     auto last_meter = std::chrono::steady_clock::now();
     auto last_reconnect_try = std::chrono::steady_clock::now();
     uint64_t prev_k = 0, prev_s = 0, prev_h = 0;
+    float hold_raw_db = -96.0f, hold_in_db = -96.0f, hold_out_db = -96.0f, hold_gr_db = 0.0f;
+    auto hold_raw_t = last_meter, hold_in_t = last_meter, hold_out_t = last_meter, hold_gr_t = last_meter;
 
     const auto flush_midi = [&]() {
         if (opts.midi_out_target.has_value()) {
@@ -1612,14 +1683,18 @@ int main(int argc, char* argv[]) {
                     const float v = std::min(2.0f, live_perc_level.load() + 0.1f);
                     live_perc_level.store(v); engine.set_perc_level(v);
                     speak << "Perc level: " << std::setprecision(2) << v;
-                } else if (ch == 'l') {
+                } else if (ch == 'u') {
                     const float v = std::max(0.0f, live_tonal_level.load() - 0.1f);
                     live_tonal_level.store(v); engine.set_tonal_level(v);
                     speak << "Tonal level: " << std::setprecision(2) << v;
-                } else if (ch == 'L') {
+                } else if (ch == 'U') {
                     const float v = std::min(2.0f, live_tonal_level.load() + 0.1f);
                     live_tonal_level.store(v); engine.set_tonal_level(v);
                     speak << "Tonal level: " << std::setprecision(2) << v;
+                } else if (ch == 'l' || ch == 'L') {
+                    const bool lt = !live_lock_timbre.load(std::memory_order_relaxed);
+                    live_lock_timbre.store(lt, std::memory_order_relaxed);
+                    speak << "Lock timbre: " << (lt ? "ON" : "OFF");
                 } else if (ch == 'f') {
                     const float st = std::max(-12.0f, live_formant_st.load() - 1.0f);
                     live_formant_st.store(st); engine.set_formant_shift(std::pow(2.0f, st / 12.0f));
@@ -1664,8 +1739,12 @@ int main(int argc, char* argv[]) {
                     g_stop_requested = 1;
                 }
                 const std::string msg = speak.str();
-                if (!msg.empty() && !opts.meter) {
-                    std::cout << msg << "\n" << std::flush;
+                if (!msg.empty()) {
+                    if (opts.meter) {
+                        std::cout << "\r\033[K" << msg << "\n" << std::flush;
+                    } else {
+                        std::cout << msg << "\n" << std::flush;
+                    }
                 }
             }
         }
@@ -1759,9 +1838,16 @@ int main(int argc, char* argv[]) {
             if (now - last_meter >= std::chrono::milliseconds(100)) {
                 last_meter = now;
                 const auto st = engine.snapshot_stats();
-                const float in_db = vt::lin_to_db(st.in_clean_rms);
-                const float pk_db = vt::lin_to_db(st.in_clean_peak_abs);
-                const float out_db = vt::lin_to_db(st.out_rms);
+                const float raw_pk_db = std::max(-96.0f, vt::lin_to_db(st.in_raw_peak_abs));
+                const float in_db = std::max(-96.0f, vt::lin_to_db(st.in_clean_rms));
+                const float pk_db = std::max(-96.0f, vt::lin_to_db(st.in_clean_peak_abs));
+                const float out_db = std::max(-96.0f, vt::lin_to_db(st.out_rms));
+                const float out_pk_db = std::max(-96.0f, vt::lin_to_db(st.out_peak_abs));
+                constexpr auto kHold = std::chrono::milliseconds(1500);
+                if (raw_pk_db >= hold_raw_db || now - hold_raw_t >= kHold) { hold_raw_db = raw_pk_db; hold_raw_t = now; }
+                if (pk_db >= hold_in_db || now - hold_in_t >= kHold) { hold_in_db = pk_db; hold_in_t = now; }
+                if (out_pk_db >= hold_out_db || now - hold_out_t >= kHold) { hold_out_db = out_pk_db; hold_out_t = now; }
+                if (st.gr_db <= hold_gr_db || now - hold_gr_t >= kHold) { hold_gr_db = st.gr_db; hold_gr_t = now; }
                 const char k_ch = (st.kick_count > prev_k) ? 'K' : '.';
                 const char s_ch = (st.snare_count > prev_s) ? 'S' : '.';
                 const char h_ch = (st.hat_count > prev_h) ? 'H' : '.';
@@ -1769,12 +1855,12 @@ int main(int argc, char* argv[]) {
                 prev_s = st.snare_count;
                 prev_h = st.hat_count;
                 std::cout << "\r" << std::fixed << std::setprecision(1)
-                          << "IN:" << std::setw(5) << in_db << "dB "
-                          << "PK:" << std::setw(5) << pk_db << "dB "
+                          << "RAW:" << std::setw(5) << hold_raw_db << "dB "
+                          << "IN:" << std::setw(5) << in_db << "(pk" << std::setw(5) << hold_in_db << ") "
                           << "GAIN:" << std::setw(4) << live_gain_db.load() << " "
                           << "G:" << (st.gate_gain > 0.5f ? "O" : "-") << " "
-                          << "GR:" << std::setw(4) << st.gr_db << " "
-                          << "OUT:" << std::setw(5) << out_db << "dB "
+                          << "GR:" << std::setw(4) << hold_gr_db << " "
+                          << "OUT:" << std::setw(5) << out_db << "(pk" << std::setw(5) << hold_out_db << ") "
                           << "DRY:" << std::setprecision(2) << live_dry.load() << " "
                           << "SUB:" << live_sub_level.load() << " "
                           << std::setprecision(1)
@@ -1784,6 +1870,7 @@ int main(int argc, char* argv[]) {
                           << "F2:" << std::setw(4) << static_cast<int>(st.last_f2_hz) << " "
                           << "[" << k_ch << s_ch << h_ch << "] "
                           << (live_bypass.load() ? (opts.dsp.bypass_mode == vt::BypassMode::MuteWet ? "[MUTE]" : "[BYP]") : "[LIVE]")
+                          << (live_lock_timbre.load() ? "[LK]" : "")
                           << (live_perc_mute.load() ? "[PMUTE]" : "")
                           << (live_tonal_mute.load() ? "[TMUTE]" : "")
                           << "  " << std::flush;

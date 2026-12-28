@@ -20,7 +20,7 @@
 #endif
 
 #define VT_API_VERSION 2
-#define VT_VERSION_STRING "0.4.0"
+#define VT_VERSION_STRING "1.0.0"
 
 #ifdef __cplusplus
 extern "C" {

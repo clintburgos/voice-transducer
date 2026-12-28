@@ -189,7 +189,11 @@ void test_cli_smoke() {
     VT_CHECK(out.find("--midi-only") != std::string::npos);
 
     const int rc_ver = run_cli_capture("--version", out);
-    VT_CHECK_MSG(rc_ver == 0 && out.find("0.4.0") != std::string::npos, "--version failed: %s", out.c_str());
+    VT_CHECK_MSG(rc_ver == 0 && out.find("1.0.0") != std::string::npos, "--version failed: %s", out.c_str());
+
+    const int rc_s8 = run_cli_capture("--stem-layout stereo8 --lock-timbre --hop-ms 10 --bypass-note 60 --in-ch all --in __nonexistent_device__", out);
+    VT_CHECK_MSG(rc_s8 != 0 && out.find("Unable to resolve input device") != std::string::npos,
+                 "v1.0.0 flags (stereo8/lock-timbre/hop-ms/bypass-note/in-ch all) failed parsing: %s", out.c_str());
 
     const int rc_midionly_err = run_cli_capture("--midi-only", out);
     VT_CHECK_MSG(rc_midionly_err != 0 && out.find("--midi-out") != std::string::npos,
@@ -392,7 +396,7 @@ void test_cli_smoke() {
         }
     }
     const int rc_vto_ver = run_off("--version", out);
-    VT_CHECK_MSG(rc_vto_ver == 0 && out.find("0.4.0") != std::string::npos,
+    VT_CHECK_MSG(rc_vto_ver == 0 && out.find("1.0.0") != std::string::npos,
                  "vt-offline --version failed: %s", out.c_str());
     const int rc_vto2 = run_off("--offline-in " + off_in + " --in-ch 2 --offline-out " + off_ch2 + " --preset bass-sub", out);
     VT_CHECK_MSG(rc_vto2 == 0 && out.find("peak=0.0000") != std::string::npos,

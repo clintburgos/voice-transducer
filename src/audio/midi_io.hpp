@@ -38,6 +38,7 @@ class MidiIo {
 public:
     using CcCallback = std::function<void(uint8_t channel, uint8_t cc, uint8_t value)>;
     using ProgramCallback = std::function<void(uint8_t channel, uint8_t program)>;
+    using NoteCallback = std::function<void(uint8_t channel, uint8_t note, uint8_t velocity)>;
 
     MidiIo() noexcept = default;
     ~MidiIo();
@@ -47,7 +48,8 @@ public:
 
     bool start_output(const std::string& target, std::string& err_msg);
     bool start_input(const std::string& source_query, CcCallback on_cc, std::string& err_msg,
-                     ProgramCallback on_program = nullptr);
+                     ProgramCallback on_program = nullptr,
+                     NoteCallback on_note_on = nullptr);
     void stop();
 
     void send(const MidiEvent& ev);
@@ -69,6 +71,7 @@ private:
     std::vector<MIDIEndpointRef> connected_sources_;
     CcCallback on_cc_;
     ProgramCallback on_program_;
+    NoteCallback on_note_on_;
 };
 
 }  // namespace vt

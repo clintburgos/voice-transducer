@@ -38,8 +38,19 @@ struct vt_host {
     std::atomic<bool> live_bypass{false};
     std::atomic<bool> prev_pedal_high{false};
     std::atomic<int> active_preset_idx{-1};
+    uint32_t midi_in_ch = 0;
     uint32_t bypass_cc = 64;
     bool bypass_cc_toggle = true;
+    uint32_t bypass_note = 200;
+    uint32_t dry_cc = 1;
+    uint32_t perc_mute_cc = 65;
+    uint32_t tonal_mute_cc = 66;
+    uint32_t sub_cc = 74;
+    uint32_t kick_hz_cc = 200;
+    uint32_t kick_decay_cc = 200;
+    uint32_t snare_hz_cc = 200;
+    uint32_t snare_decay_cc = 200;
+    uint32_t hat_decay_cc = 200;
     std::string midi_status = "Off";
 };
 
@@ -129,6 +140,11 @@ void fill_host_cfg(const vt::EngineConfig& c, vt_host_config_t& out) {
     out.drone_hz = c.drone_hz;
     out.drone_level = c.drone_level;
     out.drone_ratio = c.drone_ratio;
+    out.kick_hz = c.kick_freq_hz;
+    out.kick_decay_ms = c.kick_decay_ms;
+    out.snare_hz = c.snare_freq_hz;
+    out.snare_decay_ms = c.snare_decay_ms;
+    out.hat_decay_ms = c.hat_decay_ms;
 }
 
 }  // namespace
@@ -238,8 +254,19 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
     const bool want_midi_in = (opts->midi_in_target != nullptr && opts->midi_in_target[0] != '\0');
     host->midi.stop();
     host->midi_out_active.store(false, std::memory_order_relaxed);
+    host->midi_in_ch = (opts->midi_in_ch <= 16) ? opts->midi_in_ch : 0;
     host->bypass_cc = (opts->bypass_cc <= 127) ? opts->bypass_cc : 64;
     host->bypass_cc_toggle = (opts->bypass_cc_toggle != 0);
+    host->bypass_note = opts->bypass_note;
+    host->dry_cc = opts->dry_cc;
+    host->perc_mute_cc = opts->perc_mute_cc;
+    host->tonal_mute_cc = opts->tonal_mute_cc;
+    host->sub_cc = opts->sub_cc;
+    host->kick_hz_cc = opts->kick_hz_cc;
+    host->kick_decay_cc = opts->kick_decay_cc;
+    host->snare_hz_cc = opts->snare_hz_cc;
+    host->snare_decay_cc = opts->snare_decay_cc;
+    host->hat_decay_cc = opts->hat_decay_cc;
     host->prev_pedal_high.store(false, std::memory_order_relaxed);
 
     if (want_midi_out) {
@@ -252,7 +279,9 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
     }
     if (want_midi_in) {
         std::string merr;
-        auto on_cc = [host](uint8_t /*ch*/, uint8_t cc, uint8_t val) {
+        auto on_cc = [host](uint8_t ch, uint8_t cc, uint8_t val) {
+            if (host->midi_in_ch != 0 && static_cast<uint32_t>(ch + 1) != host->midi_in_ch) return;
+            const float norm = static_cast<float>(val) / 127.0f;
             if (cc == host->bypass_cc) {
                 const bool high = (val >= 64);
                 if (host->bypass_cc_toggle) {
@@ -274,9 +303,45 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
                     }
                     host->engine.set_bypass(high);
                 }
+            } else if (host->dry_cc < 128 && cc == host->dry_cc) {
+                { std::lock_guard<std::mutex> lk(host->cfg_mu); host->active_cfg.dry_mix = norm; }
+                host->engine.set_dry_mix(norm);
+            } else if (host->perc_mute_cc < 128 && cc == host->perc_mute_cc) {
+                const bool m = (val >= 64);
+                { std::lock_guard<std::mutex> lk(host->cfg_mu); host->active_cfg.perc_mute = m; }
+                host->engine.set_perc_mute(m);
+            } else if (host->tonal_mute_cc < 128 && cc == host->tonal_mute_cc) {
+                const bool m = (val >= 64);
+                { std::lock_guard<std::mutex> lk(host->cfg_mu); host->active_cfg.tonal_mute = m; }
+                host->engine.set_tonal_mute(m);
+            } else if (host->sub_cc < 128 && cc == host->sub_cc) {
+                const float s = 2.0f * norm;
+                { std::lock_guard<std::mutex> lk(host->cfg_mu); host->active_cfg.sub_level = s; }
+                host->engine.set_sub_level(s);
+            } else if ((host->kick_hz_cc < 128 && cc == host->kick_hz_cc) ||
+                       (host->kick_decay_cc < 128 && cc == host->kick_decay_cc) ||
+                       (host->snare_hz_cc < 128 && cc == host->snare_hz_cc) ||
+                       (host->snare_decay_cc < 128 && cc == host->snare_decay_cc) ||
+                       (host->hat_decay_cc < 128 && cc == host->hat_decay_cc)) {
+                float kh = 48.0f, kd = 140.0f, sh = 185.0f, sd = 75.0f, hd = 38.0f;
+                {
+                    std::lock_guard<std::mutex> lk(host->cfg_mu);
+                    if (host->kick_hz_cc < 128 && cc == host->kick_hz_cc) host->active_cfg.kick_freq_hz = 25.0f + 95.0f * norm;
+                    if (host->kick_decay_cc < 128 && cc == host->kick_decay_cc) host->active_cfg.kick_decay_ms = 30.0f + 570.0f * norm;
+                    if (host->snare_hz_cc < 128 && cc == host->snare_hz_cc) host->active_cfg.snare_freq_hz = 100.0f + 300.0f * norm;
+                    if (host->snare_decay_cc < 128 && cc == host->snare_decay_cc) host->active_cfg.snare_decay_ms = 20.0f + 380.0f * norm;
+                    if (host->hat_decay_cc < 128 && cc == host->hat_decay_cc) host->active_cfg.hat_decay_ms = 10.0f + 190.0f * norm;
+                    kh = host->active_cfg.kick_freq_hz;
+                    kd = host->active_cfg.kick_decay_ms;
+                    sh = host->active_cfg.snare_freq_hz;
+                    sd = host->active_cfg.snare_decay_ms;
+                    hd = host->active_cfg.hat_decay_ms;
+                }
+                host->engine.set_drum_tuning(kh, kd, sh, sd, hd);
             }
         };
-        auto on_pc = [host](uint8_t /*ch*/, uint8_t prog) {
+        auto on_pc = [host](uint8_t ch, uint8_t prog) {
+            if (host->midi_in_ch != 0 && static_cast<uint32_t>(ch + 1) != host->midi_in_ch) return;
             const auto& infos = vt::list_preset_infos();
             if (prog < infos.size()) {
                 vt::EngineConfig pc_cfg{};
@@ -289,7 +354,16 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
                 host->active_preset_idx.store(static_cast<int>(prog), std::memory_order_relaxed);
             }
         };
-        if (!host->midi.start_input(opts->midi_in_target, on_cc, merr, on_pc)) {
+        auto on_note = [host](uint8_t ch, uint8_t note, uint8_t /*vel*/) {
+            if (host->midi_in_ch != 0 && static_cast<uint32_t>(ch + 1) != host->midi_in_ch) return;
+            if (host->bypass_note < 128 && note == host->bypass_note) {
+                const bool next = !host->live_bypass.load(std::memory_order_relaxed);
+                host->live_bypass.store(next, std::memory_order_relaxed);
+                { std::lock_guard<std::mutex> lk(host->cfg_mu); host->active_cfg.bypass = next; }
+                host->engine.set_bypass(next);
+            }
+        };
+        if (!host->midi.start_input(opts->midi_in_target, on_cc, merr, on_pc, on_note)) {
             host->midi.stop();
             host->midi_out_active.store(false, std::memory_order_relaxed);
             copy_str(err_buf, err_cap, merr);
@@ -328,9 +402,11 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
     cfg.follow_clock = (opts->sample_rate <= 0.0);
     cfg.sample_rate = (opts->sample_rate > 0.0) ? opts->sample_rate : 48000.0;
     cfg.stems_mode = (opts->stems_mode != 0);
-    cfg.stem_layout = (opts->stem_layout == 2)
-                          ? vt::StemLayout::Compact4
-                          : ((opts->stem_layout == 1) ? vt::StemLayout::Mono6 : vt::StemLayout::Stereo12);
+    cfg.stem_layout = (opts->stem_layout == 3)
+                          ? vt::StemLayout::Stereo8
+                          : ((opts->stem_layout == 2)
+                                 ? vt::StemLayout::Compact4
+                                 : ((opts->stem_layout == 1) ? vt::StemLayout::Mono6 : vt::StemLayout::Stereo12));
     cfg.stem_start_ch_1based = (opts->stem_start_ch_1based >= 1) ? opts->stem_start_ch_1based : 1;
     cfg.dry_mix = start_cfg.dry_mix;
     cfg.dsp_config = start_cfg;
@@ -399,6 +475,7 @@ void vt_host_get_stats(const vt_host_t* host, vt_host_stats_t* out) {
     out->bypass = host->live_bypass.load(std::memory_order_relaxed) ? 1 : 0;
     out->active_preset_idx = host->active_preset_idx.load(std::memory_order_relaxed);
     out->in_db = vt::lin_to_db(st.in_clean_rms);
+    out->in_raw_peak_db = vt::lin_to_db(st.in_raw_peak_abs);
     out->in_peak_db = vt::lin_to_db(st.in_clean_peak_abs);
     out->out_db = vt::lin_to_db(st.out_rms);
     out->out_peak_db = vt::lin_to_db(st.out_peak_abs);
@@ -694,6 +771,25 @@ void vt_host_set_drone_full(vt_host_t* host, float hz, float level, float ratio)
     host->engine.set_drone(chz, clv, cr);
 }
 
+void vt_host_set_drum_tuning(vt_host_t* host, float kick_hz, float kick_decay_ms,
+                             float snare_hz, float snare_decay_ms, float hat_decay_ms) {
+    if (host == nullptr) return;
+    const float kh = vt::clampf(kick_hz, 25.0f, 120.0f);
+    const float kd = vt::clampf(kick_decay_ms, 30.0f, 600.0f);
+    const float sh = vt::clampf(snare_hz, 100.0f, 400.0f);
+    const float sd = vt::clampf(snare_decay_ms, 20.0f, 400.0f);
+    const float hd = vt::clampf(hat_decay_ms, 10.0f, 200.0f);
+    {
+        std::lock_guard<std::mutex> lk(host->cfg_mu);
+        host->active_cfg.kick_freq_hz = kh;
+        host->active_cfg.kick_decay_ms = kd;
+        host->active_cfg.snare_freq_hz = sh;
+        host->active_cfg.snare_decay_ms = sd;
+        host->active_cfg.hat_decay_ms = hd;
+    }
+    host->engine.set_drum_tuning(kh, kd, sh, sd, hd);
+}
+
 int vt_host_calibrate_room(uint32_t in_device_id,
                            uint32_t out_device_id,
                            uint32_t in_ch_1based,
@@ -795,7 +891,7 @@ int vt_host_save_profile(const char* name, const vt_profile_state_t* state, char
         << "in_ch=" << state->in_ch << "\n"
         << "out_ch=" << (state->out_ch ? state->out_ch : 1) << "\n"
         << "stem_start_ch=" << (state->stem_start_ch ? state->stem_start_ch : 1) << "\n"
-        << "stem_layout=" << (state->stem_layout == 2 ? "compact4" : (state->stem_layout == 1 ? "mono6" : "stereo12")) << "\n"
+        << "stem_layout=" << (state->stem_layout == 3 ? "stereo8" : (state->stem_layout == 2 ? "compact4" : (state->stem_layout == 1 ? "mono6" : "stereo12"))) << "\n"
         << "buffer=" << (state->buffer_frames ? state->buffer_frames : 64) << "\n"
         << "sr=" << (state->sample_rate > 0 ? state->sample_rate : 48000.0) << "\n"
         << "follow_clock=" << (state->sample_rate <= 0 ? 1 : 0) << "\n"
@@ -830,11 +926,27 @@ int vt_host_save_profile(const char* name, const vt_profile_state_t* state, char
         << "drone_hz=" << d.drone_hz << "\n"
         << "drone_level=" << d.drone_level << "\n"
         << "drone_ratio=" << d.drone_ratio << "\n"
+        << "kick_hz=" << d.kick_hz << "\n"
+        << "kick_decay=" << d.kick_decay_ms << "\n"
+        << "snare_hz=" << d.snare_hz << "\n"
+        << "snare_decay=" << d.snare_decay_ms << "\n"
+        << "hat_decay=" << d.hat_decay_ms << "\n"
         << "bypass_mode=" << (d.bypass_mode == 1 ? "mute" : "dry") << "\n"
         << "midi_out=" << state->midi_out << "\n"
         << "midi_in=" << state->midi_in << "\n"
+        << "midi_in_ch=" << (state->midi_in_ch ? std::to_string(state->midi_in_ch) : "all") << "\n"
         << "bypass_cc=" << state->bypass_cc << "\n"
-        << "bypass_cc_mode=" << (state->bypass_cc_toggle ? "toggle" : "hold") << "\n";
+        << "bypass_cc_mode=" << (state->bypass_cc_toggle ? "toggle" : "hold") << "\n"
+        << "bypass_note=" << state->bypass_note << "\n"
+        << "dry_cc=" << state->dry_cc << "\n"
+        << "perc_mute_cc=" << state->perc_mute_cc << "\n"
+        << "tonal_mute_cc=" << state->tonal_mute_cc << "\n"
+        << "sub_cc=" << state->sub_cc << "\n"
+        << "kick_hz_cc=" << state->kick_hz_cc << "\n"
+        << "kick_decay_cc=" << state->kick_decay_cc << "\n"
+        << "snare_hz_cc=" << state->snare_hz_cc << "\n"
+        << "snare_decay_cc=" << state->snare_decay_cc << "\n"
+        << "hat_decay_cc=" << state->hat_decay_cc << "\n";
     return 1;
 }
 
@@ -856,8 +968,19 @@ int vt_host_load_profile(const char* name, vt_profile_state_t* state, char* err_
     state->buffer_frames = 64;
     state->sample_rate = 0.0;
     state->require_headphones = 1;
+    state->midi_in_ch = 0;
     state->bypass_cc = 64;
     state->bypass_cc_toggle = 1;
+    state->bypass_note = 200;
+    state->dry_cc = 1;
+    state->perc_mute_cc = 65;
+    state->tonal_mute_cc = 66;
+    state->sub_cc = 74;
+    state->kick_hz_cc = 200;
+    state->kick_decay_cc = 200;
+    state->snare_hz_cc = 200;
+    state->snare_decay_cc = 200;
+    state->hat_decay_cc = 200;
     copy_str(state->preset_name, sizeof(state->preset_name), "default");
 
     bool follow_clock = false;
@@ -887,10 +1010,13 @@ int vt_host_load_profile(const char* name, vt_profile_state_t* state, char* err_
         else if (k == "out") copy_str(state->out_name, sizeof(state->out_name), v);
         else if (k == "aux_out") copy_str(state->aux_name, sizeof(state->aux_name), v);
         else if (k == "no_primary_out") state->no_primary_out = (v == "1") ? 1 : 0;
-        else if (k == "in_ch" && parse_u32_val(v, u)) state->in_ch = u;
+        else if (k == "in_ch") {
+            if (v == "all" || v == "0") state->in_ch = 0;
+            else if (parse_u32_val(v, u)) state->in_ch = u;
+        }
         else if (k == "out_ch" && parse_u32_val(v, u) && u >= 1) state->out_ch = u;
         else if (k == "stem_start_ch" && parse_u32_val(v, u) && u >= 1) state->stem_start_ch = u;
-        else if (k == "stem_layout") state->stem_layout = (v == "compact4") ? 2 : (v == "mono6" ? 1 : 0);
+        else if (k == "stem_layout") state->stem_layout = (v == "stereo8") ? 3 : ((v == "compact4") ? 2 : (v == "mono6" ? 1 : 0));
         else if (k == "buffer" && parse_u32_val(v, u)) state->buffer_frames = u;
         else if (k == "sr" && parse_double_val(v, d)) state->sample_rate = d;
         else if (k == "follow_clock") follow_clock = (v == "1");
@@ -924,11 +1050,30 @@ int vt_host_load_profile(const char* name, vt_profile_state_t* state, char* err_
         else if (k == "drone_hz" && parse_double_val(v, d)) cfg.drone_hz = static_cast<float>(d);
         else if (k == "drone_level" && parse_double_val(v, d)) cfg.drone_level = static_cast<float>(d);
         else if (k == "drone_ratio" && parse_double_val(v, d)) cfg.drone_ratio = static_cast<float>(d);
+        else if (k == "kick_hz" && parse_double_val(v, d)) cfg.kick_freq_hz = static_cast<float>(d);
+        else if (k == "kick_decay" && parse_double_val(v, d)) cfg.kick_decay_ms = static_cast<float>(d);
+        else if (k == "snare_hz" && parse_double_val(v, d)) cfg.snare_freq_hz = static_cast<float>(d);
+        else if (k == "snare_decay" && parse_double_val(v, d)) cfg.snare_decay_ms = static_cast<float>(d);
+        else if (k == "hat_decay" && parse_double_val(v, d)) cfg.hat_decay_ms = static_cast<float>(d);
         else if (k == "bypass_mode") cfg.bypass_mode = (v == "mute") ? vt::BypassMode::MuteWet : vt::BypassMode::Dry;
         else if (k == "midi_out") copy_str(state->midi_out, sizeof(state->midi_out), v);
         else if (k == "midi_in") copy_str(state->midi_in, sizeof(state->midi_in), v);
+        else if (k == "midi_in_ch") {
+            if (v == "all" || v == "0") state->midi_in_ch = 0;
+            else if (parse_u32_val(v, u) && u >= 1 && u <= 16) state->midi_in_ch = u;
+        }
         else if (k == "bypass_cc" && parse_u32_val(v, u) && u <= 127) state->bypass_cc = u;
         else if (k == "bypass_cc_mode") state->bypass_cc_toggle = (v != "hold") ? 1 : 0;
+        else if (k == "bypass_note" && parse_u32_val(v, u) && u <= 127) state->bypass_note = u;
+        else if (k == "dry_cc" && parse_u32_val(v, u) && u <= 127) state->dry_cc = u;
+        else if (k == "perc_mute_cc" && parse_u32_val(v, u) && u <= 127) state->perc_mute_cc = u;
+        else if (k == "tonal_mute_cc" && parse_u32_val(v, u) && u <= 127) state->tonal_mute_cc = u;
+        else if (k == "sub_cc" && parse_u32_val(v, u) && u <= 127) state->sub_cc = u;
+        else if (k == "kick_hz_cc" && parse_u32_val(v, u) && u <= 127) state->kick_hz_cc = u;
+        else if (k == "kick_decay_cc" && parse_u32_val(v, u) && u <= 127) state->kick_decay_cc = u;
+        else if (k == "snare_hz_cc" && parse_u32_val(v, u) && u <= 127) state->snare_hz_cc = u;
+        else if (k == "snare_decay_cc" && parse_u32_val(v, u) && u <= 127) state->snare_decay_cc = u;
+        else if (k == "hat_decay_cc" && parse_u32_val(v, u) && u <= 127) state->hat_decay_cc = u;
     }
     if (follow_clock) state->sample_rate = 0.0;
     fill_host_cfg(cfg, state->dsp);

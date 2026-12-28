@@ -28,6 +28,7 @@ inline const std::vector<PresetInfo>& list_preset_infos() {
         {"drone",        "Warm vocal lead over continuous C3 Sa/Pa tonic drone (tonal-only)"},
         {"drone-only",   "Continuous Sa/Pa tonic drone bed only (override pitch via --drone-hz)"},
         {"whisper",      "High-sensitivity breath-bypass whisper-vowel & quiet beatbox preset"},
+        {"whisper-tonal","Tonal-only whisper formant morphing with breath-bypass (drums off)"},
         {"tight",        "Short, dry, punchy club drum decays with standard tonal synth"},
         {"industrial",   "Dark formant-shifted saw synth + long booming metallic drums"},
         {"vocal-coach",  "Tonal-only full-harmonic vowel feedback synth (75-1400 Hz, 50% dry blend)"},
@@ -202,6 +203,16 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
         cfg.tonal_enter_db = -62.0f;
         cfg.tonal_exit_db = -66.0f;
         cfg.perc_thresh_scale = 0.65f;
+        return true;
+    }
+    if (key == "whisper-tonal" || key == "whisper-only") {
+        cfg.tonal_only = true;
+        cfg.breath_bypass = true;
+        cfg.breath_gain = 1.5f;
+        cfg.tonal_enter_db = -62.0f;
+        cfg.tonal_exit_db = -66.0f;
+        cfg.voice = SynthVoice::SawFormant;
+        cfg.sub_level = 0.0f;
         return true;
     }
     if (key == "tight") {

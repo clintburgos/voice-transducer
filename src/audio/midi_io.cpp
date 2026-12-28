@@ -115,7 +115,8 @@ bool MidiIo::start_output(const std::string& target, std::string& err_msg) {
 }
 
 bool MidiIo::start_input(const std::string& source_query, CcCallback on_cc, std::string& err_msg,
-                         ProgramCallback on_program) {
+                         ProgramCallback on_program,
+                         NoteCallback on_note_on) {
     if (client_ == 0) {
         if (MIDIClientCreate(CFSTR("voice-transducer"), nullptr, nullptr, &client_) != noErr) {
             err_msg = "Failed to create CoreMIDI client";
@@ -124,6 +125,7 @@ bool MidiIo::start_input(const std::string& source_query, CcCallback on_cc, std:
     }
     on_cc_ = std::move(on_cc);
     on_program_ = std::move(on_program);
+    on_note_on_ = std::move(on_note_on);
     if (MIDIInputPortCreate(client_, CFSTR("vt-in"), &MidiIo::read_proc, this, &in_port_) != noErr) {
         err_msg = "Failed to create CoreMIDI input port";
         return false;
@@ -172,6 +174,7 @@ void MidiIo::stop() {
     use_virtual_ = false;
     on_cc_ = nullptr;
     on_program_ = nullptr;
+    on_note_on_ = nullptr;
 }
 
 void MidiIo::send(const MidiEvent& ev) {
@@ -226,6 +229,11 @@ void MidiIo::read_proc(const MIDIPacketList* pktlist, void* read_proc_ref_con, v
             const uint8_t ch = static_cast<uint8_t>(pkt->data[0] & 0x0Fu);
             const uint8_t prog = static_cast<uint8_t>(pkt->data[1] & 0x7Fu);
             self->on_program_(ch, prog);
+        } else if (pkt->length >= 3 && (pkt->data[0] & 0xF0u) == 0x90u && pkt->data[2] > 0 && self->on_note_on_) {
+            const uint8_t ch = static_cast<uint8_t>(pkt->data[0] & 0x0Fu);
+            const uint8_t note = static_cast<uint8_t>(pkt->data[1] & 0x7Fu);
+            const uint8_t vel = static_cast<uint8_t>(pkt->data[2] & 0x7Fu);
+            self->on_note_on_(ch, note, vel);
         }
         pkt = MIDIPacketNext(pkt);
     }

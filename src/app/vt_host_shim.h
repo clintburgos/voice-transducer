@@ -38,7 +38,7 @@ typedef struct vt_host_start_opts {
     uint32_t buffer_frames;        /* 32..512 */
     double sample_rate;            /* 0 = follow clock */
     int stems_mode;
-    int stem_layout;               /* 0=stereo12, 1=mono6, 2=compact4 */
+    int stem_layout;               /* 0=stereo12, 1=mono6, 2=compact4, 3=stereo8 */
     uint32_t stem_start_ch_1based; /* 1..N */
     int require_headphones;
     int start_bypassed;
@@ -46,8 +46,19 @@ typedef struct vt_host_start_opts {
     const char* record_wav_path;   /* NULL/empty = no recording */
     const char* midi_out_target;   /* NULL/empty = off, "virtual" or substr */
     const char* midi_in_target;    /* NULL/empty = off, "all" or substr */
+    uint32_t midi_in_ch;           /* 0=all, 1..16 */
     uint32_t bypass_cc;            /* 0..127 (default 64) */
     int bypass_cc_toggle;          /* 1=toggle, 0=hold */
+    uint32_t bypass_note;          /* >=128=off, 0..127=Note-On footswitch toggle */
+    uint32_t dry_cc;               /* default 1 */
+    uint32_t perc_mute_cc;         /* default 65 */
+    uint32_t tonal_mute_cc;        /* default 66 */
+    uint32_t sub_cc;               /* default 74 */
+    uint32_t kick_hz_cc;           /* >=128=off */
+    uint32_t kick_decay_cc;        /* >=128=off */
+    uint32_t snare_hz_cc;          /* >=128=off */
+    uint32_t snare_decay_cc;       /* >=128=off */
+    uint32_t hat_decay_cc;         /* >=128=off */
 } vt_host_start_opts_t;
 
 typedef struct vt_host_stats {
@@ -58,6 +69,7 @@ typedef struct vt_host_stats {
     int bypass;
     int active_preset_idx;
     float in_db;
+    float in_raw_peak_db;
     float in_peak_db;
     float out_db;
     float out_peak_db;
@@ -109,6 +121,11 @@ typedef struct vt_host_config {
     float drone_hz;
     float drone_level;
     float drone_ratio;
+    float kick_hz;
+    float kick_decay_ms;
+    float snare_hz;
+    float snare_decay_ms;
+    float hat_decay_ms;
 } vt_host_config_t;
 
 typedef struct vt_profile_state {
@@ -128,8 +145,19 @@ typedef struct vt_profile_state {
     double sample_rate;
     int require_headphones;
     int start_bypassed;
+    uint32_t midi_in_ch;
     uint32_t bypass_cc;
     int bypass_cc_toggle;
+    uint32_t bypass_note;
+    uint32_t dry_cc;
+    uint32_t perc_mute_cc;
+    uint32_t tonal_mute_cc;
+    uint32_t sub_cc;
+    uint32_t kick_hz_cc;
+    uint32_t kick_decay_cc;
+    uint32_t snare_hz_cc;
+    uint32_t snare_decay_cc;
+    uint32_t hat_decay_cc;
     vt_host_config_t dsp;
 } vt_profile_state_t;
 
@@ -183,6 +211,8 @@ void vt_host_set_formant_shift_st(vt_host_t* host, float semitones);
 void vt_host_set_resonator_q(vt_host_t* host, float q_scale);
 void vt_host_set_drone(vt_host_t* host, float hz, float level);
 void vt_host_set_drone_full(vt_host_t* host, float hz, float level, float ratio);
+void vt_host_set_drum_tuning(vt_host_t* host, float kick_hz, float kick_decay_ms,
+                             float snare_hz, float snare_decay_ms, float hat_decay_ms);
 
 int vt_host_calibrate_room(uint32_t in_device_id,
                            uint32_t out_device_id,

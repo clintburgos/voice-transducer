@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cfenv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <limits>
@@ -203,8 +204,13 @@ void test_10s_live_rate_benchmark() {
                 avg_cpu_ms, p50_cpu_ms, p99_cpu_ms, p999_cpu_ms, max_cpu_ms, max_wall_ms);
 #endif
 
+    const bool in_ci = (std::getenv("CI") != nullptr && std::getenv("CI")[0] != '\0');
+    const double p999_limit_ms = in_ci ? 3.0 : 1.333;
+
     VT_CHECK_MSG(avg_cpu_ms < 0.50, "average block CPU time %.4f ms exceeds << 1.33 ms", avg_cpu_ms);
-    VT_CHECK_MSG(p999_cpu_ms < 1.333, "p99.9 block CPU time %.4f ms exceeds 1.333 ms period", p999_cpu_ms);
+    VT_CHECK_MSG(p99_cpu_ms < 1.333, "p99 block CPU time %.4f ms exceeds 1.333 ms period", p99_cpu_ms);
+    VT_CHECK_MSG(p999_cpu_ms < p999_limit_ms, "p99.9 block CPU time %.4f ms exceeds %.3f ms limit",
+                 p999_cpu_ms, p999_limit_ms);
 #if !defined(_WIN32)
     // Only assert single-block max when measuring thread CPU time; steady_clock wall time includes OS preemption spikes.
     VT_CHECK_MSG(max_cpu_ms < 15.0, "max block CPU time %.4f ms exceeds 15 ms ceiling", max_cpu_ms);

@@ -36,11 +36,20 @@ struct TrailPoint: Identifiable {
 }
 
 private let kDroneNotes: [(label: String, hz: Float)] = [
-    ("C2", 65.41), ("D2", 73.42), ("E2", 82.41), ("F2", 87.31), ("G2", 98.00),
-    ("A2", 110.00), ("B2", 123.47), ("C3", 130.81), ("C#3", 138.59), ("D3", 146.83),
-    ("Eb3", 155.56), ("E3", 164.81), ("F3", 174.61), ("G3", 196.00), ("A3", 220.00),
-    ("B3", 246.94), ("C4", 261.63)
+    ("C2", 65.41), ("C#2/Db2", 69.30), ("D2", 73.42), ("D#2/Eb2", 77.78),
+    ("E2", 82.41), ("F2", 87.31), ("F#2/Gb2", 92.50), ("G2", 98.00),
+    ("G#2/Ab2", 103.83), ("A2", 110.00), ("A#2/Bb2", 116.54), ("B2", 123.47),
+    ("C3", 130.81), ("C#3/Db3", 138.59), ("D3", 146.83), ("D#3/Eb3", 155.56),
+    ("E3", 164.81), ("F3", 174.61), ("F#3/Gb3", 185.00), ("G3", 196.00),
+    ("G#3/Ab3", 207.65), ("A3", 220.00), ("A#3/Bb3", 233.08), ("B3", 246.94),
+    ("C4", 261.63)
 ]
+
+struct PitchPoint: Identifiable {
+    let id = UUID()
+    let f0: Float
+    let voiced: Bool
+}
 
 final class EngineController: ObservableObject {
     private var host: OpaquePointer?
@@ -51,6 +60,9 @@ final class EngineController: ObservableObject {
     private var prevSnare: UInt64 = 0
     private var prevHat: UInt64 = 0
     private var grHoldTicks: Int = 0
+    private var inHoldTicks: Int = 0
+    private var outHoldTicks: Int = 0
+    private var rawHoldTicks: Int = 0
     private var reconnectWaiting: Bool = false
     private var lastReconnectAttempt: Date = .distantPast
     private var syncingFromHost: Bool = false
@@ -67,10 +79,10 @@ final class EngineController: ObservableObject {
     @Published var selectedInId: UInt32 = 0
     @Published var selectedOutId: UInt32 = 0
     @Published var selectedAuxId: UInt32 = 0
-    @Published var selectedInCh: UInt32 = 0
+    @Published var selectedInCh: UInt32 = 1
     @Published var selectedOutCh: UInt32 = 1
     @Published var stemStartCh: UInt32 = 1
-    @Published var stemLayout: Int = 0  // 0=stereo12, 1=mono6, 2=compact4
+    @Published var stemLayout: Int = 0  // 0=stereo12, 1=mono6, 2=compact4, 3=stereo8
     @Published var bufferFrames: UInt32 = 64
     @Published var sampleRateChoice: Double = 0  // 0 = Auto/Follow
     @Published var stemsMode: Bool = false
@@ -81,8 +93,19 @@ final class EngineController: ObservableObject {
 
     @Published var midiOutTarget: String = ""     // ""=Off, "virtual", or dest name
     @Published var midiInTarget: String = ""      // ""=Off, "all", or source name
+    @Published var midiInCh: UInt32 = 0           // 0=All, 1..16
     @Published var bypassCc: UInt32 = 64
     @Published var bypassCcToggle: Bool = true
+    @Published var bypassNote: UInt32 = 200       // >=128=Off, 0..127=Note-On footswitch
+    @Published var dryCc: UInt32 = 1
+    @Published var percMuteCc: UInt32 = 65
+    @Published var tonalMuteCc: UInt32 = 66
+    @Published var subCc: UInt32 = 74
+    @Published var kickHzCc: UInt32 = 200
+    @Published var kickDecayCc: UInt32 = 200
+    @Published var snareHzCc: UInt32 = 200
+    @Published var snareDecayCc: UInt32 = 200
+    @Published var hatDecayCc: UInt32 = 200
 
     @Published var selectedPreset: String = "default"
     @Published var voiceId: Int = 0
@@ -116,8 +139,14 @@ final class EngineController: ObservableObject {
     @Published var formantShiftSt: Float = 0.0
     @Published var resonatorQ: Float = 1.0
     @Published var droneHz: Float = 130.81
+    @Published var droneCents: Float = 0.0
     @Published var droneLevel: Float = 0.0
     @Published var droneIsMa: Bool = false  // false=Sa/Pa (1.5), true=Sa/Ma (4/3)
+    @Published var kickHz: Float = 48.0
+    @Published var kickDecayMs: Float = 140.0
+    @Published var snareHz: Float = 185.0
+    @Published var snareDecayMs: Float = 75.0
+    @Published var hatDecayMs: Float = 38.0
 
     @Published var running: Bool = false
     @Published var recording: Bool = false
@@ -128,9 +157,13 @@ final class EngineController: ObservableObject {
     @Published var errorBanner: String = ""
     @Published var midiStatus: String = "Off"
     @Published var inDb: Float = -96
+    @Published var inRawPeakDb: Float = -96
+    @Published var inRawHeldDb: Float = -96
     @Published var inPeakDb: Float = -96
+    @Published var inHeldDb: Float = -96
     @Published var outDb: Float = -96
     @Published var outPeakDb: Float = -96
+    @Published var outHeldDb: Float = -96
     @Published var grDb: Float = 0
     @Published var grHeldDb: Float = 0
     @Published var f0Hz: Float = 0
@@ -138,6 +171,8 @@ final class EngineController: ObservableObject {
     @Published var f2Hz: Float = 1500
     @Published var voiced: Bool = false
     @Published var vowelTrail: [TrailPoint] = []
+    @Published var pitchHistory: [PitchPoint] = []
+    @Published var showCoachMode: Bool = false
     @Published var kickFlash: Bool = false
     @Published var snareFlash: Bool = false
     @Published var hatFlash: Bool = false
@@ -192,9 +227,19 @@ final class EngineController: ObservableObject {
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             guard let self = self else { return ev }
-            if ev.keyCode == 49 && ev.modifierFlags.intersection([.command, .option, .control]).isEmpty {
-                if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView {
-                    return ev
+            let mods = ev.modifierFlags.intersection([.command, .option, .control])
+            // Cmd+B always toggles Bypass cleanly even when a button/control has keyboard focus.
+            if mods == [.command], let chars = ev.charactersIgnoringModifiers?.lowercased(), chars == "b" {
+                self.toggleBypassShortcut()
+                return nil
+            }
+            // Only intercept unmodified Space when no text view or button/control owns focus
+            // so VoiceOver and keyboard navigation can activate focused NSButton controls normally.
+            if ev.keyCode == 49 && mods.isEmpty {
+                if let responder = NSApp.keyWindow?.firstResponder {
+                    if responder is NSTextView || responder is NSButton || responder is NSControl {
+                        return ev
+                    }
                 }
                 self.toggleBypassShortcut()
                 return nil
@@ -284,7 +329,9 @@ final class EngineController: ObservableObject {
 
     func clampChannelSelections() {
         let maxIn = currentIn?.inputChannels ?? 1
-        if selectedInCh > maxIn { selectedInCh = 0 }
+        if selectedInCh > maxIn {
+            selectedInCh = maxIn >= 2 ? 1 : 0
+        }
         let maxOutStart = max(1, (currentOut?.outputChannels ?? 2) > 1 ? (currentOut!.outputChannels - 1) : 1)
         if selectedOutCh < 1 || selectedOutCh > maxOutStart { selectedOutCh = 1 }
     }
@@ -293,7 +340,7 @@ final class EngineController: ObservableObject {
         if let mic = builtInMic {
             let wasRunning = running
             selectedInId = mic.id
-            selectedInCh = 0
+            selectedInCh = mic.inputChannels >= 2 ? 1 : 0
             persistSettings()
             if wasRunning {
                 stop()
@@ -323,8 +370,19 @@ final class EngineController: ObservableObject {
         defaults.set(autoReconnect, forKey: "vt.autoReconnect")
         defaults.set(midiOutTarget, forKey: "vt.midiOut")
         defaults.set(midiInTarget, forKey: "vt.midiIn")
+        defaults.set(Int(midiInCh), forKey: "vt.midiInCh")
         defaults.set(Int(bypassCc), forKey: "vt.bypassCc")
         defaults.set(bypassCcToggle, forKey: "vt.bypassCcToggle")
+        defaults.set(Int(bypassNote), forKey: "vt.bypassNote")
+        defaults.set(Int(dryCc), forKey: "vt.dryCc")
+        defaults.set(Int(percMuteCc), forKey: "vt.percMuteCc")
+        defaults.set(Int(tonalMuteCc), forKey: "vt.tonalMuteCc")
+        defaults.set(Int(subCc), forKey: "vt.subCc")
+        defaults.set(Int(kickHzCc), forKey: "vt.kickHzCc")
+        defaults.set(Int(kickDecayCc), forKey: "vt.kickDecayCc")
+        defaults.set(Int(snareHzCc), forKey: "vt.snareHzCc")
+        defaults.set(Int(snareDecayCc), forKey: "vt.snareDecayCc")
+        defaults.set(Int(hatDecayCc), forKey: "vt.hatDecayCc")
         defaults.set(requireHeadphones, forKey: "vt.requireHeadphones")
         defaults.set(stemsMode, forKey: "vt.stemsMode")
         defaults.set(noPrimaryOut, forKey: "vt.noPrimaryOut")
@@ -333,8 +391,14 @@ final class EngineController: ObservableObject {
         defaults.set(noiseGateDb, forKey: "vt.noiseGateDb")
         defaults.set(windHpfHz, forKey: "vt.windHpfHz")
         defaults.set(droneHz, forKey: "vt.droneHz")
+        defaults.set(droneCents, forKey: "vt.droneCents")
         defaults.set(droneLevel, forKey: "vt.droneLevel")
         defaults.set(droneIsMa, forKey: "vt.droneIsMa")
+        defaults.set(kickHz, forKey: "vt.kickHz")
+        defaults.set(kickDecayMs, forKey: "vt.kickDecayMs")
+        defaults.set(snareHz, forKey: "vt.snareHz")
+        defaults.set(snareDecayMs, forKey: "vt.snareDecayMs")
+        defaults.set(hatDecayMs, forKey: "vt.hatDecayMs")
     }
 
     func restorePersistedSettings() {
@@ -362,8 +426,19 @@ final class EngineController: ObservableObject {
         if defaults.object(forKey: "vt.autoReconnect") != nil { autoReconnect = defaults.bool(forKey: "vt.autoReconnect") }
         if let mo = defaults.string(forKey: "vt.midiOut") { midiOutTarget = mo }
         if let mi = defaults.string(forKey: "vt.midiIn") { midiInTarget = mi }
+        if defaults.object(forKey: "vt.midiInCh") != nil { midiInCh = UInt32(max(0, min(16, defaults.integer(forKey: "vt.midiInCh")))) }
         if defaults.object(forKey: "vt.bypassCc") != nil { bypassCc = UInt32(max(0, min(127, defaults.integer(forKey: "vt.bypassCc")))) }
         if defaults.object(forKey: "vt.bypassCcToggle") != nil { bypassCcToggle = defaults.bool(forKey: "vt.bypassCcToggle") }
+        if defaults.object(forKey: "vt.bypassNote") != nil { bypassNote = UInt32(max(0, min(200, defaults.integer(forKey: "vt.bypassNote")))) }
+        if defaults.object(forKey: "vt.dryCc") != nil { dryCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.dryCc")))) }
+        if defaults.object(forKey: "vt.percMuteCc") != nil { percMuteCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.percMuteCc")))) }
+        if defaults.object(forKey: "vt.tonalMuteCc") != nil { tonalMuteCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.tonalMuteCc")))) }
+        if defaults.object(forKey: "vt.subCc") != nil { subCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.subCc")))) }
+        if defaults.object(forKey: "vt.kickHzCc") != nil { kickHzCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.kickHzCc")))) }
+        if defaults.object(forKey: "vt.kickDecayCc") != nil { kickDecayCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.kickDecayCc")))) }
+        if defaults.object(forKey: "vt.snareHzCc") != nil { snareHzCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.snareHzCc")))) }
+        if defaults.object(forKey: "vt.snareDecayCc") != nil { snareDecayCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.snareDecayCc")))) }
+        if defaults.object(forKey: "vt.hatDecayCc") != nil { hatDecayCc = UInt32(max(0, min(200, defaults.integer(forKey: "vt.hatDecayCc")))) }
         if defaults.object(forKey: "vt.requireHeadphones") != nil { requireHeadphones = defaults.bool(forKey: "vt.requireHeadphones") }
         if defaults.object(forKey: "vt.stemsMode") != nil { stemsMode = defaults.bool(forKey: "vt.stemsMode") }
         if defaults.object(forKey: "vt.noPrimaryOut") != nil { noPrimaryOut = defaults.bool(forKey: "vt.noPrimaryOut") }
@@ -380,7 +455,13 @@ final class EngineController: ObservableObject {
             if hz >= 30 { droneHz = hz }
         }
         if defaults.object(forKey: "vt.droneLevel") != nil { droneLevel = defaults.float(forKey: "vt.droneLevel") }
+        if defaults.object(forKey: "vt.droneCents") != nil { droneCents = defaults.float(forKey: "vt.droneCents") }
         if defaults.object(forKey: "vt.droneIsMa") != nil { droneIsMa = defaults.bool(forKey: "vt.droneIsMa") }
+        if defaults.object(forKey: "vt.kickHz") != nil { kickHz = defaults.float(forKey: "vt.kickHz") }
+        if defaults.object(forKey: "vt.kickDecayMs") != nil { kickDecayMs = defaults.float(forKey: "vt.kickDecayMs") }
+        if defaults.object(forKey: "vt.snareHz") != nil { snareHz = defaults.float(forKey: "vt.snareHz") }
+        if defaults.object(forKey: "vt.snareDecayMs") != nil { snareDecayMs = defaults.float(forKey: "vt.snareDecayMs") }
+        if defaults.object(forKey: "vt.hatDecayMs") != nil { hatDecayMs = defaults.float(forKey: "vt.hatDecayMs") }
         syncingFromHost = false
         clampChannelSelections()
         pushLiveParams()
@@ -413,8 +494,19 @@ final class EngineController: ObservableObject {
         st.buffer_frames = bufferFrames
         st.sample_rate = sampleRateChoice
         st.require_headphones = requireHeadphones ? 1 : 0
+        st.midi_in_ch = midiInCh
         st.bypass_cc = bypassCc
         st.bypass_cc_toggle = bypassCcToggle ? 1 : 0
+        st.bypass_note = bypassNote
+        st.dry_cc = dryCc
+        st.perc_mute_cc = percMuteCc
+        st.tonal_mute_cc = tonalMuteCc
+        st.sub_cc = subCc
+        st.kick_hz_cc = kickHzCc
+        st.kick_decay_cc = kickDecayCc
+        st.snare_hz_cc = snareHzCc
+        st.snare_decay_cc = snareDecayCc
+        st.hat_decay_cc = hatDecayCc
         st.dsp.voice_id = Int32(voiceId)
         st.dsp.bypass_mode = muteWetBypass ? 1 : 0
         st.dsp.tonal_only = tonalOnly ? 1 : 0
@@ -441,9 +533,14 @@ final class EngineController: ObservableObject {
         st.dsp.tonal_thresh_db = tonalThreshDb
         st.dsp.formant_shift_st = formantShiftSt
         st.dsp.resonator_q = resonatorQ
-        st.dsp.drone_hz = droneHz
+        st.dsp.drone_hz = droneHz * pow(2.0, droneCents / 1200.0)
         st.dsp.drone_level = droneLevel
         st.dsp.drone_ratio = droneIsMa ? (4.0 / 3.0) : 1.5
+        st.dsp.kick_hz = kickHz
+        st.dsp.kick_decay_ms = kickDecayMs
+        st.dsp.snare_hz = snareHz
+        st.dsp.snare_decay_ms = snareDecayMs
+        st.dsp.hat_decay_ms = hatDecayMs
 
         var errBuf = [CChar](repeating: 0, count: 256)
         if vt_host_save_profile(name, &st, &errBuf, errBuf.count) != 0 {
@@ -491,8 +588,19 @@ final class EngineController: ObservableObject {
         requireHeadphones = classroomLocked ? true : (st.require_headphones != 0)
         midiOutTarget = mo
         midiInTarget = mi
+        midiInCh = st.midi_in_ch
         bypassCc = st.bypass_cc
         bypassCcToggle = (st.bypass_cc_toggle != 0)
+        bypassNote = st.bypass_note
+        dryCc = st.dry_cc
+        percMuteCc = st.perc_mute_cc
+        tonalMuteCc = st.tonal_mute_cc
+        subCc = st.sub_cc
+        kickHzCc = st.kick_hz_cc
+        kickDecayCc = st.kick_decay_cc
+        snareHzCc = st.snare_hz_cc
+        snareDecayCc = st.snare_decay_cc
+        hatDecayCc = st.hat_decay_cc
 
         syncingFromHost = true
         selectedPreset = pName.isEmpty ? "default" : pName
@@ -523,8 +631,14 @@ final class EngineController: ObservableObject {
         formantShiftSt = st.dsp.formant_shift_st
         resonatorQ = st.dsp.resonator_q
         droneHz = st.dsp.drone_hz > 0 ? st.dsp.drone_hz : 130.81
+        droneCents = 0.0
         droneLevel = st.dsp.drone_level
         droneIsMa = st.dsp.drone_ratio < 1.42
+        kickHz = st.dsp.kick_hz > 0 ? st.dsp.kick_hz : 48.0
+        kickDecayMs = st.dsp.kick_decay_ms > 0 ? st.dsp.kick_decay_ms : 140.0
+        snareHz = st.dsp.snare_hz > 0 ? st.dsp.snare_hz : 185.0
+        snareDecayMs = st.dsp.snare_decay_ms > 0 ? st.dsp.snare_decay_ms : 75.0
+        hatDecayMs = st.dsp.hat_decay_ms > 0 ? st.dsp.hat_decay_ms : 38.0
         syncingFromHost = false
         pushLiveParams()
         profileNameInput = name
@@ -576,8 +690,14 @@ final class EngineController: ObservableObject {
         formantShiftSt = cfg.formant_shift_st
         resonatorQ = cfg.resonator_q
         droneHz = cfg.drone_hz > 0 ? cfg.drone_hz : 130.81
+        droneCents = 0.0
         droneLevel = cfg.drone_level
         droneIsMa = cfg.drone_ratio < 1.42
+        kickHz = cfg.kick_hz > 0 ? cfg.kick_hz : 48.0
+        kickDecayMs = cfg.kick_decay_ms > 0 ? cfg.kick_decay_ms : 140.0
+        snareHz = cfg.snare_hz > 0 ? cfg.snare_hz : 185.0
+        snareDecayMs = cfg.snare_decay_ms > 0 ? cfg.snare_decay_ms : 75.0
+        hatDecayMs = cfg.hat_decay_ms > 0 ? cfg.hat_decay_ms : 38.0
         syncingFromHost = false
     }
 
@@ -660,8 +780,19 @@ final class EngineController: ObservableObject {
         opts.stem_start_ch_1based = stemStartCh
         opts.require_headphones = requireHeadphones ? 1 : 0
         opts.start_bypassed = startBypassed ? 1 : 0
+        opts.midi_in_ch = midiInCh
         opts.bypass_cc = bypassCc
         opts.bypass_cc_toggle = bypassCcToggle ? 1 : 0
+        opts.bypass_note = bypassNote
+        opts.dry_cc = dryCc
+        opts.perc_mute_cc = percMuteCc
+        opts.tonal_mute_cc = tonalMuteCc
+        opts.sub_cc = subCc
+        opts.kick_hz_cc = kickHzCc
+        opts.kick_decay_cc = kickDecayCc
+        opts.snare_hz_cc = snareHzCc
+        opts.snare_decay_cc = snareDecayCc
+        opts.hat_decay_cc = hatDecayCc
 
         var errBuf = [CChar](repeating: 0, count: 512)
         let ok = midiOutTarget.withCString { moStr in
@@ -720,7 +851,8 @@ final class EngineController: ObservableObject {
         vt_host_set_tonal_thresh_db(h, tonalThreshDb)
         vt_host_set_formant_shift_st(h, formantShiftSt)
         vt_host_set_resonator_q(h, resonatorQ)
-        vt_host_set_drone_full(h, droneHz, droneLevel, droneIsMa ? (4.0 / 3.0) : 1.5)
+        vt_host_set_drone_full(h, droneHz * pow(2.0, droneCents / 1200.0), droneLevel, droneIsMa ? (4.0 / 3.0) : 1.5)
+        vt_host_set_drum_tuning(h, kickHz, kickDecayMs, snareHz, snareDecayMs, hatDecayMs)
     }
 
     func toggleRecording() {
@@ -785,13 +917,39 @@ final class EngineController: ObservableObject {
             }
         }
         inDb = max(-96, st.in_db)
+        inRawPeakDb = max(-96, st.in_raw_peak_db)
         inPeakDb = max(-96, st.in_peak_db)
         outDb = max(-96, st.out_db)
         outPeakDb = max(-96, st.out_peak_db)
         grDb = st.gr_db
+        // 1.5 s peak-hold @ 50 ms tick = 30 ticks
+        if inRawPeakDb >= inRawHeldDb {
+            inRawHeldDb = inRawPeakDb
+            rawHoldTicks = 30
+        } else if rawHoldTicks > 0 {
+            rawHoldTicks -= 1
+        } else {
+            inRawHeldDb = max(-96, inRawHeldDb - 0.8)
+        }
+        if inPeakDb >= inHeldDb {
+            inHeldDb = inPeakDb
+            inHoldTicks = 30
+        } else if inHoldTicks > 0 {
+            inHoldTicks -= 1
+        } else {
+            inHeldDb = max(-96, inHeldDb - 0.8)
+        }
+        if outPeakDb >= outHeldDb {
+            outHeldDb = outPeakDb
+            outHoldTicks = 30
+        } else if outHoldTicks > 0 {
+            outHoldTicks -= 1
+        } else {
+            outHeldDb = max(-96, outHeldDb - 0.8)
+        }
         if grDb < grHeldDb {
             grHeldDb = grDb
-            grHoldTicks = 40  // hold ~2s
+            grHoldTicks = 30
         } else if grHoldTicks > 0 {
             grHoldTicks -= 1
         } else {
@@ -802,6 +960,8 @@ final class EngineController: ObservableObject {
         f1Hz = st.f1_hz
         f2Hz = st.f2_hz
         voiced = (st.voiced != 0)
+        pitchHistory.append(PitchPoint(f0: f0Hz, voiced: voiced))
+        if pitchHistory.count > 120 { pitchHistory.removeFirst(pitchHistory.count - 120) }
         if voiced || showWhisperCursor {
             vowelTrail.append(TrailPoint(f1: f1Hz, f2: f2Hz, whisper: !voiced))
             if vowelTrail.count > 24 { vowelTrail.removeFirst(vowelTrail.count - 24) }
@@ -862,6 +1022,7 @@ struct VowelMapView: View {
     let voiced: Bool
     let showWhisper: Bool
     let trail: [TrailPoint]
+    var mapHeight: CGFloat = 118
 
     var body: some View {
         Canvas { ctx, size in
@@ -899,7 +1060,7 @@ struct VowelMapView: View {
                            with: .color(.cyan), lineWidth: 2)
             }
         }
-        .frame(height: 118)
+        .frame(height: mapHeight)
         .cornerRadius(8)
         .accessibilityLabel("Vowel target map showing F1 \(Int(f1)) hertz and F2 \(Int(f2)) hertz")
     }
@@ -929,6 +1090,100 @@ struct CentsTunerBar: View {
     }
 }
 
+struct PitchTraceView: View {
+    let history: [PitchPoint]
+
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.10)))
+            // Horizontal octave reference lines (C2=65.4, C3=130.8, C4=261.6, C5=523.3)
+            let refs: [(String, Float)] = [("C2", 65.41), ("C3", 130.81), ("C4", 261.63), ("C5", 523.25)]
+            func yFor(_ hz: Float) -> CGFloat {
+                let lo = log2(Float(55.0))
+                let hi = log2(Float(880.0))
+                let norm = max(0, min(1, (log2(max(55.0, hz)) - lo) / (hi - lo)))
+                return (1.0 - CGFloat(norm)) * (size.height - 20) + 10
+            }
+            for (lbl, hz) in refs {
+                let y = yFor(hz)
+                var line = Path()
+                line.move(to: CGPoint(x: 0, y: y))
+                line.addLine(to: CGPoint(x: size.width, y: y))
+                ctx.stroke(line, with: .color(Color.white.opacity(0.12)), lineWidth: 1)
+                ctx.draw(Text(lbl).font(.caption2.monospaced()).foregroundColor(.white.opacity(0.45)),
+                         at: CGPoint(x: 18, y: y - 7))
+            }
+            guard history.count > 1 else { return }
+            let dx = size.width / CGFloat(max(1, history.count - 1))
+            var path = Path()
+            var drawing = false
+            for (i, p) in history.enumerated() {
+                if p.voiced && p.f0 >= 40 {
+                    let pt = CGPoint(x: CGFloat(i) * dx, y: yFor(p.f0))
+                    if !drawing {
+                        path.move(to: pt)
+                        drawing = true
+                    } else {
+                        path.addLine(to: pt)
+                    }
+                } else {
+                    drawing = false
+                }
+            }
+            ctx.stroke(path, with: .color(.mint), lineWidth: 2.5)
+        }
+        .cornerRadius(10)
+        .accessibilityLabel("Pitch history trace")
+    }
+}
+
+struct VocalCoachSheet: View {
+    @ObservedObject var ctl: EngineController
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let pc = ctl.pitchNoteAndCents
+        VStack(spacing: 16) {
+            HStack {
+                Text("Vocal Coach Mode").font(.title2.bold())
+                Spacer()
+                Text(ctl.voiced ? String(format: "%.1f Hz  •  F1 %d Hz  •  F2 %d Hz", ctl.f0Hz, Int(ctl.f1Hz), Int(ctl.f2Hz)) : "Listening...")
+                    .font(.callout.monospaced())
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button("Close") { dismiss() }
+            }
+            HStack(spacing: 24) {
+                VStack(spacing: 6) {
+                    Text(ctl.voiced ? pc.note : "--")
+                        .font(.system(size: 88, weight: .bold, design: .rounded))
+                        .foregroundColor(ctl.voiced ? (abs(pc.cents) < 15 ? .green : .orange) : .secondary)
+                    Text(ctl.voiced ? "\(pc.cents >= 0 ? "+" : "")\(pc.cents) cents" : "Sing or hum a note")
+                        .font(.title3.monospaced())
+                        .foregroundColor(ctl.voiced ? (abs(pc.cents) < 15 ? .green : .orange) : .secondary)
+                    CentsTunerBar(cents: pc.cents, active: ctl.voiced)
+                        .frame(height: 28)
+                }
+                .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Vowel Formant Zones (oo / ah / ee)").font(.caption.bold()).foregroundColor(.secondary)
+                    VowelMapView(f1: ctl.f1Hz, f2: ctl.f2Hz, voiced: ctl.voiced,
+                                 showWhisper: ctl.showWhisperCursor, trail: ctl.vowelTrail,
+                                 mapHeight: 190)
+                        .frame(width: 300)
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Pitch History Trace (last ~6s)").font(.caption.bold()).foregroundColor(.secondary)
+                PitchTraceView(history: ctl.pitchHistory)
+                    .frame(height: 180)
+            }
+        }
+        .padding(24)
+        .frame(width: 780, height: 480)
+    }
+}
+
 struct SetupGuideSheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -945,8 +1200,8 @@ struct SetupGuideSheet: View {
                     Text("VoiceTransducer is ad-hoc signed. If macOS blocks it, right-click -> Open, or run:\n  xattr -dr com.apple.quarantine VoiceTransducer.app")
                         .font(.caption.monospaced())
                     Divider()
-                    Text("2. AudioUnit v2 Plugin (Logic / MainStage / Ableton)").font(.headline)
-                    Text("Copy VoiceTransducer.component into:\n  ~/Library/Audio/Plug-Ins/Components/\nThen clear quarantine:\n  xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/VoiceTransducer.component")
+                    Text("2. DAW Plugins: VST3 Multi-Out & AudioUnit v2").font(.headline)
+                    Text("Copy VoiceTransducer.vst3 into:\n  ~/Library/Audio/Plug-Ins/VST3/ (1 stereo in, 6 stereo stem outs: Mix/Kick/Snare/Hat/Tonal/Dry)\nCopy VoiceTransducer.component into:\n  ~/Library/Audio/Plug-Ins/Components/\nClear quarantine if blocked (or run First-Time Open helper in the DMG).")
                         .font(.caption.monospaced())
                     Divider()
                     Text("3. BlackHole 16ch Virtual Routing (Optional for Stems)").font(.headline)
@@ -954,11 +1209,11 @@ struct SetupGuideSheet: View {
                         .font(.caption)
                     Divider()
                     Text("4. Ableton Live Stem Channels").font(.headline)
-                    Text("• stereo12 (12 ch): 1-2 Mix, 3-4 Kick, 5-6 Snare, 7-8 Hat, 9-10 Tonal, 11-12 Dry\n• mono6 (6 ch): 1 Mix, 2 Kick, 3 Snare, 4 Hat, 5 Tonal, 6 Dry\n• compact4 (4 ch): Kick, Snare, Hat, Tonal (e.g. BlackHole 3-6 with Stem Start Ch = 3)")
+                    Text("• stereo12 (12 ch): 1-2 Mix, 3-4 Kick, 5-6 Snare, 7-8 Hat, 9-10 Tonal, 11-12 Dry\n• stereo8 (8 ch): 1-2 Kick, 3-4 Snare, 5-6 Hat, 7-8 Tonal\n• mono6 (6 ch): 1 Mix, 2 Kick, 3 Snare, 4 Hat, 5 Tonal, 6 Dry\n• compact4 (4 ch): Kick, Snare, Hat, Tonal (e.g. BlackHole 3-6 with Stem Start Ch = 3)")
                         .font(.caption.monospaced())
                     Divider()
                     Text("5. Shortcuts & Safety").font(.headline)
-                    Text("• Press Spacebar anytime to toggle Bypass (LIVE / BYPASSED).\n• Keep 'Require Headphones' ON to prevent built-in speaker feedback.\n• Avoid AirPods / Bluetooth headsets for live vocal monitoring (100-250 ms lag).")
+                    Text("• Press Cmd+B (or Spacebar when no button/text field is focused) to toggle Bypass.\n• Keep 'Require Headphones' ON to prevent built-in speaker feedback.\n• Avoid AirPods / Bluetooth headsets for live vocal monitoring (100-250 ms lag).")
                         .font(.caption)
                 }
             }
@@ -1012,6 +1267,10 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .help("Click or press Spacebar to toggle bypass")
                     .accessibilityLabel("Bypass status \(ctl.bypass ? "bypassed" : "live"). Press Spacebar to toggle.")
+
+                    Button("Coach") { ctl.showCoachMode = true }
+                        .help("Open large across-the-desk Vocal Coach mode")
+                        .accessibilityLabel("Open Large Vocal Coach Mode")
 
                     if !ctl.classroomLocked {
                         Button("Guide") { ctl.showSetupGuide = true }
@@ -1083,8 +1342,9 @@ struct ContentView: View {
                 // Live Meters + Pitch/Cents Tuner + Vowel Map
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
-                        meterRow("IN", ctl.inDb, peakDb: ctl.inPeakDb)
-                        meterRow("OUT", ctl.outDb, peakDb: ctl.outPeakDb)
+                        meterRow("RAW", ctl.inRawPeakDb, peakDb: ctl.inRawHeldDb)
+                        meterRow("IN", ctl.inDb, peakDb: ctl.inHeldDb)
+                        meterRow("OUT", ctl.outDb, peakDb: ctl.outHeldDb)
                         let pc = ctl.pitchNoteAndCents
                         HStack(spacing: 8) {
                             badge("K", ctl.kickFlash, .orange)
@@ -1117,13 +1377,21 @@ struct ContentView: View {
                                 ForEach(ctl.inputDevices) { d in
                                     Text("\(d.name) [#\(d.id), \(d.inputChannels)ch, \(d.rateLabel)]").tag(d.id)
                                 }
-                            }.labelsHidden().onChange(of: ctl.selectedInId) { ctl.clampChannelSelections() }
+                            }.labelsHidden().onChange(of: ctl.selectedInId) { _ in ctl.clampChannelSelections() }
                             Picker("Ch", selection: $ctl.selectedInCh) {
-                                Text("All Ch").tag(UInt32(0))
+                                Text("All Ch (Downmix)").tag(UInt32(0))
                                 ForEach(1...max(1, Int(ctl.currentIn?.inputChannels ?? 1)), id: \.self) { c in
                                     Text("Ch \(c)").tag(UInt32(c))
                                 }
-                            }.frame(width: 90)
+                            }.frame(width: 145)
+                        }
+                        if ctl.selectedInCh == 0 && (ctl.currentIn?.inputChannels ?? 1) > 2 {
+                            GridRow {
+                                Spacer().frame(width: 55)
+                                Text("Warning: Summing all \(ctl.currentIn?.inputChannels ?? 0) input channels may include loopbacks or instruments. Select Ch 1 to isolate your vocal mic.")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                            }
                         }
                         GridRow {
                             Text("Output").frame(width: 55, alignment: .trailing)
@@ -1131,7 +1399,7 @@ struct ContentView: View {
                                 ForEach(ctl.outputDevices) { d in
                                     Text("\(d.name) [#\(d.id), \(d.outputChannels)ch, \(d.rateLabel)]").tag(d.id)
                                 }
-                            }.labelsHidden().disabled(ctl.noPrimaryOut).onChange(of: ctl.selectedOutId) { ctl.clampChannelSelections() }
+                            }.labelsHidden().disabled(ctl.noPrimaryOut).onChange(of: ctl.selectedOutId) { _ in ctl.clampChannelSelections() }
                             Picker("Out Ch", selection: $ctl.selectedOutCh) {
                                 ForEach(1...max(1, Int(ctl.currentOut?.outputChannels ?? 2) - 1), id: \.self) { c in
                                     Text("\(c)-\(c+1)").tag(UInt32(c))
@@ -1180,6 +1448,7 @@ struct ContentView: View {
                         HStack(spacing: 12) {
                             Picker("Stem Layout", selection: $ctl.stemLayout) {
                                 Text("Stereo 12ch").tag(0)
+                                Text("Stereo 8ch (K/S/H/T)").tag(3)
                                 Text("Mono 6ch").tag(1)
                                 Text("Compact 4ch (K/S/H/T)").tag(2)
                             }.frame(width: 245)
@@ -1213,14 +1482,14 @@ struct ContentView: View {
                                     Text(voiceOptions[i]).tag(i)
                                 }
                             }
-                            .onChange(of: ctl.voiceId) { ctl.pushLiveParams() }
+                            .onChange(of: ctl.voiceId) { _ in ctl.pushLiveParams() }
                             .frame(width: 175)
-                            Toggle("Bypass", isOn: $ctl.bypass).onChange(of: ctl.bypass) { ctl.pushLiveParams() }
-                            Toggle("Mute Wet", isOn: $ctl.muteWetBypass).onChange(of: ctl.muteWetBypass) { ctl.pushLiveParams() }
-                            Toggle("Mute P", isOn: $ctl.percMute).onChange(of: ctl.percMute) { ctl.pushLiveParams() }
-                            Toggle("Mute T", isOn: $ctl.tonalMute).onChange(of: ctl.tonalMute) { ctl.pushLiveParams() }
-                            Toggle("Breath", isOn: $ctl.breathBypass).onChange(of: ctl.breathBypass) { ctl.pushLiveParams() }
-                            Toggle("Overlap", isOn: $ctl.allowOverlap).onChange(of: ctl.allowOverlap) { ctl.pushLiveParams() }
+                            Toggle("Bypass", isOn: $ctl.bypass).onChange(of: ctl.bypass) { _ in ctl.pushLiveParams() }
+                            Toggle("Mute Wet", isOn: $ctl.muteWetBypass).onChange(of: ctl.muteWetBypass) { _ in ctl.pushLiveParams() }
+                            Toggle("Mute P", isOn: $ctl.percMute).onChange(of: ctl.percMute) { _ in ctl.pushLiveParams() }
+                            Toggle("Mute T", isOn: $ctl.tonalMute).onChange(of: ctl.tonalMute) { _ in ctl.pushLiveParams() }
+                            Toggle("Breath", isOn: $ctl.breathBypass).onChange(of: ctl.breathBypass) { _ in ctl.pushLiveParams() }
+                            Toggle("Overlap", isOn: $ctl.allowOverlap).onChange(of: ctl.allowOverlap) { _ in ctl.pushLiveParams() }
                         }
                         HStack(spacing: 14) {
                             sliderCol("Gain dB", $ctl.inputGainDb, -24...36)
@@ -1231,42 +1500,48 @@ struct ContentView: View {
                             sliderCol("Tonal Lvl", $ctl.tonalLevel, 0...2)
                         }
                         HStack(spacing: 14) {
-                            sliderCol("Perc Sens", $ctl.percThresh, 0.25...2.5)
+                            sliderCol("Perc Thresh", $ctl.percThresh, 0.25...2.5)
                             sliderCol("Tonal dB", $ctl.tonalThreshDb, -75 ... -20)
                             sliderCol("Formant st", $ctl.formantShiftSt, -12...12)
                             sliderCol("Reson Q", $ctl.resonatorQ, 0.25...4.0)
                             sliderCol("Drone Lvl", $ctl.droneLevel, 0...1)
                         }
-                        // Drone Hz / Note / Sa-Pa vs Sa-Ma controls
-                        HStack(spacing: 12) {
-                            Text("Drone Hz").font(.caption.monospaced())
+                        // Drone Hz / Chromatic Note / Cents Fine-Tune / Sa-Pa vs Sa-Ma controls
+                        HStack(spacing: 10) {
+                            Text("Drone").font(.caption.monospaced())
                             Picker("Note", selection: Binding(
                                 get: {
                                     kDroneNotes.min(by: { abs($0.hz - ctl.droneHz) < abs($1.hz - ctl.droneHz) })?.hz ?? 130.81
                                 },
-                                set: { ctl.droneHz = $0; ctl.pushLiveParams() }
+                                set: { ctl.droneHz = $0; ctl.droneCents = 0; ctl.pushLiveParams() }
                             )) {
                                 ForEach(kDroneNotes, id: \.hz) { n in
                                     Text("\(n.label) (\(Int(round(n.hz))))").tag(n.hz)
                                 }
-                            }.labelsHidden().frame(width: 115)
+                            }.labelsHidden().frame(width: 125)
                             Slider(value: $ctl.droneHz, in: 55...440)
-                                .onChange(of: ctl.droneHz) { ctl.pushLiveParams() }
-                            Text(String(format: "%.1f Hz", ctl.droneHz)).font(.caption2.monospaced()).frame(width: 60, alignment: .trailing)
+                                .onChange(of: ctl.droneHz) { _ in ctl.pushLiveParams() }
+                            Text(String(format: "%.1f Hz", ctl.droneHz * pow(2.0, ctl.droneCents / 1200.0)))
+                                .font(.caption2.monospaced()).frame(width: 60, alignment: .trailing)
+                            Text("ct").font(.caption2.monospaced())
+                            Slider(value: $ctl.droneCents, in: -50...50)
+                                .frame(width: 85)
+                                .onChange(of: ctl.droneCents) { _ in ctl.pushLiveParams() }
+                            Text(String(format: "%+.0fc", ctl.droneCents)).font(.caption2.monospaced()).frame(width: 38, alignment: .trailing)
                             Picker("", selection: $ctl.droneIsMa) {
                                 Text("Sa/Pa").tag(false)
                                 Text("Sa/Ma").tag(true)
                             }
                             .pickerStyle(.segmented)
-                            .frame(width: 120)
-                            .onChange(of: ctl.droneIsMa) { ctl.pushLiveParams() }
+                            .frame(width: 110)
+                            .onChange(of: ctl.droneIsMa) { _ in ctl.pushLiveParams() }
                         }
                     }
                 }
 
                 // Stage & Extended (hidden when Classroom Lock is active)
                 if !ctl.classroomLocked {
-                    DisclosureGroup("Stage & Extended (Gate, HPF, Pitch, Drum Thresh, MIDI, Profiles)", isExpanded: $ctl.showExtended) {
+                    DisclosureGroup("Stage & Extended (Gate, HPF, Pitch, Drum Tuning, MIDI, Profiles)", isExpanded: $ctl.showExtended) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 14) {
                                 sliderCol("Gate dB", $ctl.noiseGateDb, -90 ... -6)
@@ -1277,6 +1552,13 @@ struct ContentView: View {
                                 sliderCol("Breath Gn", $ctl.breathGain, 0...2)
                             }
                             HStack(spacing: 14) {
+                                sliderCol("Kick Hz", $ctl.kickHz, 25...120)
+                                sliderCol("Kick Dec", $ctl.kickDecayMs, 30...600)
+                                sliderCol("Snare Hz", $ctl.snareHz, 100...400)
+                                sliderCol("Snare Dec", $ctl.snareDecayMs, 20...400)
+                                sliderCol("Hat Dec", $ctl.hatDecayMs, 10...200)
+                            }
+                            HStack(spacing: 14) {
                                 sliderCol("Kick Thr", $ctl.kickThresh, 0.25...4.0)
                                 sliderCol("Snare Thr", $ctl.snareThresh, 0.25...4.0)
                                 sliderCol("Hat Thr", $ctl.hatThresh, 0.25...4.0)
@@ -1285,11 +1567,11 @@ struct ContentView: View {
                                 Toggle("Auto-Reconnect", isOn: $ctl.autoReconnect)
                             }
                             HStack(spacing: 12) {
-                                Toggle("Tonal Only", isOn: $ctl.tonalOnly).onChange(of: ctl.tonalOnly) {
+                                Toggle("Tonal Only", isOn: $ctl.tonalOnly).onChange(of: ctl.tonalOnly) { _ in
                                     if ctl.tonalOnly && ctl.percOnly { ctl.percOnly = false }
                                     ctl.pushLiveParams()
                                 }
-                                Toggle("Perc Only", isOn: $ctl.percOnly).onChange(of: ctl.percOnly) {
+                                Toggle("Perc Only", isOn: $ctl.percOnly).onChange(of: ctl.percOnly) { _ in
                                     if ctl.percOnly && ctl.tonalOnly { ctl.tonalOnly = false }
                                     ctl.pushLiveParams()
                                 }
@@ -1303,14 +1585,47 @@ struct ContentView: View {
                                     Text("Off").tag("")
                                     Text("Virtual Port").tag("virtual")
                                     ForEach(ctl.midiDestinations, id: \.self) { d in Text(d).tag(d) }
-                                }.frame(width: 210)
+                                }.frame(width: 195)
                                 Picker("MIDI In", selection: $ctl.midiInTarget) {
                                     Text("Off").tag("")
                                     Text("All Sources").tag("all")
                                     ForEach(ctl.midiSources, id: \.self) { s in Text(s).tag(s) }
-                                }.frame(width: 210)
-                                Stepper("Bypass CC: \(ctl.bypassCc)", value: $ctl.bypassCc, in: 0...127)
+                                }.frame(width: 195)
+                                Picker("In Ch", selection: $ctl.midiInCh) {
+                                    Text("All").tag(UInt32(0))
+                                    ForEach(1...16, id: \.self) { c in Text("Ch \(c)").tag(UInt32(c)) }
+                                }.frame(width: 105)
+                            }
+                            HStack(spacing: 10) {
+                                Stepper("Byp CC: \(ctl.bypassCc)", value: $ctl.bypassCc, in: 0...127)
                                 Toggle("Toggle", isOn: $ctl.bypassCcToggle)
+                                Stepper("Dry CC: \(ctl.dryCc)", value: $ctl.dryCc, in: 0...127)
+                                Stepper("PMute CC: \(ctl.percMuteCc)", value: $ctl.percMuteCc, in: 0...127)
+                                Stepper("TMute CC: \(ctl.tonalMuteCc)", value: $ctl.tonalMuteCc, in: 0...127)
+                                Stepper("Sub CC: \(ctl.subCc)", value: $ctl.subCc, in: 0...127)
+                            }
+                            HStack(spacing: 10) {
+                                Stepper(ctl.bypassNote >= 128 ? "Byp Note: Off" : "Byp Note: \(ctl.bypassNote)",
+                                        value: Binding(
+                                            get: { ctl.bypassNote >= 128 ? 128 : Int(ctl.bypassNote) },
+                                            set: { ctl.bypassNote = $0 >= 128 ? 200 : UInt32(max(0, $0)) }
+                                        ), in: 0...128)
+                                Text("Drum CC Map (off=128):").font(.caption2.monospaced()).foregroundColor(.secondary)
+                                Stepper("KHz:\(ctl.kickHzCc >= 128 ? "-" : "\(ctl.kickHzCc)")",
+                                        value: Binding(get: { ctl.kickHzCc >= 128 ? 128 : Int(ctl.kickHzCc) },
+                                                       set: { ctl.kickHzCc = $0 >= 128 ? 200 : UInt32(max(0, $0)) }), in: 0...128)
+                                Stepper("KDec:\(ctl.kickDecayCc >= 128 ? "-" : "\(ctl.kickDecayCc)")",
+                                        value: Binding(get: { ctl.kickDecayCc >= 128 ? 128 : Int(ctl.kickDecayCc) },
+                                                       set: { ctl.kickDecayCc = $0 >= 128 ? 200 : UInt32(max(0, $0)) }), in: 0...128)
+                                Stepper("SHz:\(ctl.snareHzCc >= 128 ? "-" : "\(ctl.snareHzCc)")",
+                                        value: Binding(get: { ctl.snareHzCc >= 128 ? 128 : Int(ctl.snareHzCc) },
+                                                       set: { ctl.snareHzCc = $0 >= 128 ? 200 : UInt32(max(0, $0)) }), in: 0...128)
+                                Stepper("SDec:\(ctl.snareDecayCc >= 128 ? "-" : "\(ctl.snareDecayCc)")",
+                                        value: Binding(get: { ctl.snareDecayCc >= 128 ? 128 : Int(ctl.snareDecayCc) },
+                                                       set: { ctl.snareDecayCc = $0 >= 128 ? 200 : UInt32(max(0, $0)) }), in: 0...128)
+                                Stepper("HDec:\(ctl.hatDecayCc >= 128 ? "-" : "\(ctl.hatDecayCc)")",
+                                        value: Binding(get: { ctl.hatDecayCc >= 128 ? 128 : Int(ctl.hatDecayCc) },
+                                                       set: { ctl.hatDecayCc = $0 >= 128 ? 200 : UInt32(max(0, $0)) }), in: 0...128)
                             }
                             Divider()
                             HStack(spacing: 10) {
@@ -1340,6 +1655,9 @@ struct ContentView: View {
         .sheet(isPresented: $ctl.showSetupGuide) {
             SetupGuideSheet()
         }
+        .sheet(isPresented: $ctl.showCoachMode) {
+            VocalCoachSheet(ctl: ctl)
+        }
     }
 
     private func meterRow(_ label: String, _ db: Float, peakDb: Float) -> some View {
@@ -1367,7 +1685,7 @@ struct ContentView: View {
             Text("\(title): \(String(format: "%.2f", binding.wrappedValue))")
                 .font(.caption2.monospaced())
             Slider(value: binding, in: range)
-                .onChange(of: binding.wrappedValue) { ctl.pushLiveParams() }
+                .onChange(of: binding.wrappedValue) { _ in ctl.pushLiveParams() }
         }
     }
 }

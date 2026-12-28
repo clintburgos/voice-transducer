@@ -61,14 +61,14 @@ struct ParamSpec {
 };
 
 constexpr ParamSpec kParamSpecs[kParamCount] = {
-    {kParamPreset,         "Preset",           kAudioUnitParameterUnit_Indexed,           0.0f,  13.0f,   0.0f},
+    {kParamPreset,         "Preset",           kAudioUnitParameterUnit_Indexed,           0.0f,  14.0f,   0.0f},
     {kParamVoice,          "Voice",            kAudioUnitParameterUnit_Indexed,           0.0f,   4.0f,   0.0f},
     {kParamInputGainDb,    "Input Gain",       kAudioUnitParameterUnit_Decibels,        -24.0f,  36.0f,   0.0f},
     {kParamDryMix,         "Dry Mix",          kAudioUnitParameterUnit_Generic,           0.0f,   1.0f,   0.0f},
     {kParamPercLevel,      "Perc Level",       kAudioUnitParameterUnit_LinearGain,        0.0f,   2.0f,   1.0f},
     {kParamTonalLevel,     "Tonal Level",      kAudioUnitParameterUnit_LinearGain,        0.0f,   2.0f,   1.0f},
     {kParamSubLevel,       "Sub Level",        kAudioUnitParameterUnit_LinearGain,        0.0f,   2.0f,   0.25f},
-    {kParamPercThresh,     "Perc Sensitivity", kAudioUnitParameterUnit_Generic,           0.1f,   4.0f,   1.0f},
+    {kParamPercThresh,     "Perc Thresh",      kAudioUnitParameterUnit_Generic,           0.1f,   4.0f,   1.0f},
     {kParamTonalThreshDb,  "Tonal Threshold",  kAudioUnitParameterUnit_Decibels,        -80.0f, -10.0f, -50.0f},
     {kParamFormantShiftSt, "Formant Shift",    kAudioUnitParameterUnit_RelativeSemiTones, -12.0f, 12.0f,  0.0f},
     {kParamResonatorQ,     "Resonator Q",      kAudioUnitParameterUnit_Generic,           0.25f,  4.0f,   1.0f},

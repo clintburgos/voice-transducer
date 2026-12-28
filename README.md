@@ -2,28 +2,24 @@
 
 Ultra-low-latency causal Live Voice & Beatbox Musical Transducer in zero-dependency C++20.
 
-## Quickstart (No Terminal Needed)
+## Quickstart (One Primary Download per OS)
 
 Download from [GitHub Releases](https://github.com/clintburgos/voice-transducer/releases):
-- **macOS App (`VoiceTransducer-macos-arm64.app.zip`)** — native SwiftUI window with device/channel pickers (ID + rate), clickable presets with plain-English descriptions, AirPods HFP mic guard, `Drone Hz` note/slider/`Sa-Pa` vs `Sa-Ma`, peak-held `GR`, cents tuner bar, `VowelMapView` trajectory trail + whisper cursor, Play Last Recording, Spacebar bypass, collapsible Stage & Extended controls (Gate, HPF, Min/Max F0, Voicing D', Breath Gain, drum thresholds, CoreMIDI, 1-click Calibrate Room 2s, Save/Load Profiles), and built-in Setup & Ableton Guide. *(Owns macOS Microphone permission directly; no Terminal popup.)*
-- **macOS AudioUnit v2 Plugin (`VoiceTransducer-AU-macos-arm64.component.zip`)** — drop into `~/Library/Audio/Plug-Ins/Components/` for Logic Pro, MainStage, GarageBand, and Ableton Live (`aufx` / `VTrd`, 30 automatable parameters).
-- **macOS CLI (`voice-transducer-macos-arm64.tar.gz`)** — full studio routing (`44.1`–`192 kHz`, follow-clock, dual-stream BlackHole stems in `stereo12`/`mono6`/`compact4`, `--midi-only`, CoreMIDI out/in + Program Change, speakable hotkeys, profiles, offline WAV/CSV, plus `libdsp.a`, headers, `voice-transducer.pc`, and CMake config).
-- **Linux (`voice-transducer-linux-x86_64.tar.gz`)** — portable `vt-offline` CLI + `libdsp.a` + headers + `voice-transducer.pc` + CMake config.
-- **Windows (`voice-transducer-windows-x64.zip`)** — zero-dependency WASAPI live host (`voice-transducer.exe`) + `vt-offline.exe`.
 
-> **Gatekeeper (Ad-hoc Signed Builds):** Release binaries are ad-hoc signed without an Apple Developer ID certificate. Remove the quarantine attribute after downloading:
-> ```sh
-> # Native macOS app
-> xattr -dr com.apple.quarantine VoiceTransducer.app
->
-> # AudioUnit v2 plugin (install into ~/Library/Audio/Plug-Ins/Components/)
-> cp -R VoiceTransducer.component ~/Library/Audio/Plug-Ins/Components/
-> xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/VoiceTransducer.component
->
-> # CLI tarball binaries
-> xattr -dr com.apple.quarantine voice-transducer vt-offline
-> ```
-> Prebuilt macOS releases target Apple Silicon (`arm64`). On Intel Macs, build from source.
+| OS | Primary Download | What's Included |
+|---|---|---|
+| **macOS 13.0+ (Apple Silicon & Intel Universal)** | **`VoiceTransducer-1.0.0-macos-universal.dmg`** | `VoiceTransducer.app` (native SwiftUI live host + Large Vocal Coach Mode), `VoiceTransducer.vst3` (6-stereo-out multi-stem VST3), `VoiceTransducer.component` (AudioUnit v2), and **`First-Time Open (Clear Quarantine).command`** |
+| **Windows x64** | **`voice-transducer-windows-x64.zip`** | `VoiceTransducer.vst3` (multi-out VST3 for Ableton Live 12 / Reaper / Bitwig), `voice-transducer.exe` (WASAPI live host), and `vt-offline.exe` |
+| **Linux x86_64** | **`voice-transducer-linux-x86_64.tar.gz`** | `VoiceTransducer.vst3` (multi-out VST3), `bin/voice-transducer` (ALSA live host), `bin/vt-offline`, `lib/libvoice_transducer_dsp.a` (+ `libdsp.a` alias), headers, and `voice-transducer.pc` |
+
+*Also published for macOS automation/DAW-only installs:* `VoiceTransducer-1.0.0-macos-universal.pkg` (MDM-ready installer), `VoiceTransducer-macos-universal.app.zip`, `VoiceTransducer-VST3-macos-universal.vst3.zip`, `VoiceTransducer-AU-macos-universal.component.zip`, and `voice-transducer-macos-arm64.tar.gz` (CLI + library).
+
+### First-Time Open on macOS (Honest Gatekeeper Steps)
+Unless built with Apple Developer ID credentials, macOS builds are **ad-hoc signed** and not notarized by Apple:
+1. Drag `VoiceTransducer.app` to `/Applications` (and optionally `VoiceTransducer.vst3` to `~/Library/Audio/Plug-Ins/VST3/` or `VoiceTransducer.component` to `~/Library/Audio/Plug-Ins/Components/`).
+2. Double-click **`First-Time Open (Clear Quarantine).command`** inside the `.dmg` (or run `xattr -dr com.apple.quarantine /Applications/VoiceTransducer.app`).
+3. If macOS still warns, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to *VoiceTransducer*.
+4. When installing via Homebrew Cask, pass `--no-quarantine` (`brew install --cask --no-quarantine voice-transducer`).
 
 > **Classroom Lock (MDM / Managed Macs):** Set `ClassroomLock = true` in the `com.clintburgos.voice-transducer` domain to lock `Require Headphones` ON and hide advanced studio/stems/extended controls:
 > ```sh
@@ -35,41 +31,44 @@ Download from [GitHub Releases](https://github.com/clintburgos/voice-transducer/
 ## Build from Source
 
 ```sh
-# macOS CLI + portable vt-offline + C ABI example + all tests
+# macOS CLI + portable vt-offline + VST3 + C ABI example + all tests
 make all test
 
-# Linux portable libdsp.a + vt-offline + C ABI example + tests (use CXX=g++)
-make CXX=g++ libdsp.a vt-offline c-example test-dsp
+# Linux ALSA live host + vt-offline + VST3 + libvoice_transducer_dsp.a + tests
+sudo apt-get install -y libasound2-dev   # optional; enables bin/voice-transducer
+make all test
 
 # Optional Linux JACK / PipeWire host (requires libjack-dev)
-make CXX=g++ jack-host
+make jack-host
 
 # Pure-DSP tests + ASan/UBSan (macOS or Linux)
-make test-dsp asan        # add CXX=g++ on Linux
+make test-dsp asan
 
-# Native SwiftUI macOS App, AudioUnit v2, validation, and MDM .pkg/.dmg installer
+# Universal macOS 13+ SwiftUI App, AudioUnit v2, VST3, validation, and .pkg/.dmg installer
 ./packaging/macos/build_app.sh
 ./packaging/macos/build_au.sh
+./packaging/macos/build_vst3.sh
+./build/tests/test_vst3_host dist/VoiceTransducer.vst3/Contents/MacOS/VoiceTransducer
 cp -R dist/VoiceTransducer.component ~/Library/Audio/Plug-Ins/Components/
 auval -v aufx VTrd ClBu
 ./packaging/macos/build_pkg.sh
 
-# Install CLI + vt-offline + libdsp.a + headers + pkg-config (PREFIX=/usr/local)
-sudo make install         # macOS (or `sudo make install-dsp` on Linux)
+# Install binaries + libvoice_transducer_dsp.a (+ libdsp.a alias) + headers + pkg-config
+sudo make install
 ```
 
 ## Platform Feature Matrix (macOS vs Windows vs Linux)
 
-| Capability | macOS (`voice-transducer`) | Windows (`voice-transducer.exe`) | Linux (`vt-offline` / `jack_host`) |
+| Capability | macOS | Windows | Linux |
 |---|---|---|---|
-| Live Audio Backend | CoreAudio AUHAL | WASAPI shared-mode | JACK / PipeWire (`examples/jack_host.c`) |
-| Device/Channel Routing (`--in`, `--out`, `--in-ch`) | Full | Supported | JACK patchbay |
-| Dual-Stream `--aux-out` & `--stems` (`stereo12`/`mono6`/`compact4`) | Full | Not supported | Not yet (offline stems supported) |
-| `--midi-out` / `--midi-only` | CoreMIDI virtual or port | `winmm` output port | Not yet |
-| `--midi-in` CC & Program Change | Full (`--midi-in-ch`, per-band CCs) | Not supported | Not yet |
-| `--hotkeys`, `--meter`, `--calibrate`, `--profile`, `--watchdog-ms` | Full | Basic live host | N/A (`vt-offline` is batch) |
-| Offline WAV/Stems/CSV (`vt-offline`) | Full | Full | Full |
-| Native App / AudioUnit v2 | `VoiceTransducer.app` + `.component` | Use VST3 roadmap / `vt-offline` | Use `libdsp.a` / `jack_host` |
+| **Multi-Out VST3 Plugin (`VoiceTransducer.vst3`)** | Universal `arm64+x86_64` (1 in, 6 stereo outs) | `x86_64-win` (1 in, 6 stereo outs) | `x86_64-linux` (1 in, 6 stereo outs) |
+| **Live Audio Backend** | CoreAudio AUHAL + native SwiftUI app | WASAPI shared-mode (`voice-transducer.exe`) | ALSA (`voice-transducer`) / JACK (`examples/jack_host.c`) |
+| **Smart Input Channel Default** | Ch 1 on `>=2` ch (`--in-ch 0`/`all` to downmix) | Ch 1 on `>=2` ch (`--in-ch 0`/`all` to downmix) | Ch 1 on `>=2` ch (`--in-ch 0`/`all` to downmix) |
+| **AudioUnit v2 Plugin** | Universal `VoiceTransducer.component` | N/A (use VST3) | N/A (use VST3) |
+| **Dual-Stream `--aux-out` & `--stems`** | `stereo12`/`stereo8`/`mono6`/`compact4` | Use VST3 multi-out buses | Use VST3 multi-out buses |
+| **`--midi-out` / `--midi-in` + Note-On Toggle** | Full CoreMIDI (`--midi-in-ch`, `--bypass-note`, CCs, PC) | `winmm` MIDI out | Offline/VST3 |
+| **Offline WAV/Stems/CSV (`vt-offline`)** | Full (`--hop-ms`, `--dump-events`) | Full | Full |
+| **C/C++ Embedding Library** | `libvoice_transducer_dsp.a` (+ `libdsp.a` alias) | Static/shared CMake target | `libvoice_transducer_dsp.a` (+ `libdsp.a` alias) |
 
 ## CLI Highlights
 
@@ -77,7 +76,7 @@ sudo make install         # macOS (or `sudo make install-dsp` on Linux)
 ./voice-transducer --version
 ./voice-transducer --check-setup
 ./voice-transducer --list-devices [--json]
-./voice-transducer --list-presets            # includes descriptions
+./voice-transducer --list-presets            # 15 presets (includes whisper-tonal)
 ./voice-transducer --calibrate 3             # --input-gain aware room calibration + Step 2 whisper hint
 ./voice-transducer --preset bass-sub --in "Scarlett" --in-ch 1 --exact --sr auto --follow-clock --hotkeys
 ```
@@ -85,13 +84,13 @@ sudo make install         # macOS (or `sudo make install-dsp` on Linux)
 | Area | Key Flags |
 |---|---|
 | **Discovery & General** | `--list-devices`, `--json`, `--list-presets`, `--list-midi`, `--check-setup`, `--calibrate <sec>`, `--version` (`-V`), `--help` (`-h`) |
-| **Routing & Reliability** | `--in`, `--out`, `--aux-out`, `--no-primary-out` (`--aux-only`), `--midi-only`, `--exact`, `--in-ch <1..N>`, `--out-ch <1..N>`, `--stems`, `--stem-layout <stereo12\|mono6\|compact4>`, `--stem-start-ch <1..N>`, `--buffer <32..512>`, `--sr <44100..192000\|auto>`, `--follow-clock`, `--safe-bt-mic`, `--require-headphones`, `--wait-for-device`, `--watchdog-ms <ms>`, `--fail-fast`, `--no-reconnect` |
-| **Presets & Modes** | `--preset <name>` (always applied before explicit DSP flags), `--voice <saw\|sub\|keys\|harmonic\|drone>`, `--tonal-only`, `--perc-only`, `--no-duck`, `--breath-bypass`, `--start-bypassed`, `--bypass-mode <dry\|mute>` |
+| **Routing & Reliability** | `--in`, `--out`, `--aux-out`, `--no-primary-out` (`--aux-only`), `--midi-only`, `--exact`, `--in-ch <1..N\|0\|all>`, `--out-ch <1..N>`, `--stems`, `--stem-layout <stereo12\|stereo8\|mono6\|compact4>`, `--stem-start-ch <1..N>`, `--buffer <32..512>`, `--sr <44100..192000\|auto>`, `--follow-clock`, `--safe-bt-mic`, `--require-headphones`, `--wait-for-device`, `--watchdog-ms <ms>`, `--fail-fast`, `--no-reconnect` |
+| **Presets & Modes** | `--preset <name>` (always applied before explicit DSP flags), `--lock-timbre`, `--voice <saw\|sub\|keys\|harmonic\|drone>`, `--tonal-only`, `--perc-only`, `--no-duck`, `--breath-bypass`, `--start-bypassed`, `--bypass-mode <dry\|mute>` |
 | **Calibration & Tracking** | `--input-gain <dB>`, `--output-trim <dB>`, `--dry-mix <0..1>`, `--perc-level`, `--tonal-level`, `--gate <dB>`, `--hpf <hz>`, `--thresh <dB>`, `--perc-thresh`, `--kick-thresh`, `--snare-thresh`, `--hat-thresh`, `--perc-cooldown <ms>`, `--voicing-d-prime <0.2..0.65>`, `--min-f0`, `--max-f0` |
 | **Sound Design** | `--formant-shift <st>`, `--resonator-q <scale>`, `--breath <0..2>`, `--sub-level <0..2>`, `--drone-hz <hz>`, `--drone-level <0..1>`, `--kick-hz/decay`, `--snare-hz/decay`, `--hat-decay` |
-| **MIDI** | `--midi-out <virtual\|substr>`, `--midi-in <all\|substr>`, `--midi-in-ch <all\|1..16>`, `--midi-ch`, `--midi-drum-ch`, `--midi-tonal-ch`, `--midi-retrigger-st` (defaults to `1.0` for `scat`), `--midi-kick/snare/hat`, `--bypass-cc`, `--bypass-cc-mode <toggle\|hold>`, `--dry-cc`, `--perc-mute-cc`, `--tonal-mute-cc`, `--sub-cc`, `--drone-hz-cc`, `--kick/snare/hat-*-cc`, `--perc-thresh-cc`, `--kick-thresh-cc`, `--snare-thresh-cc`, `--hat-thresh-cc`, `--formant-shift-cc`, `--resonator-q-cc`, `--voice-cc`, Program Change preset switching |
-| **Accessibility & Telemetry** | `--meter` (opt-in 10 Hz status line), `--hotkeys` (speakable single-delta feedback per keypress; `h` cheat sheet, `?` full status), `--ready-chime` |
-| **Profiles & Offline** | `--profile <name>`, `--save-profile <name>`, `--offline-in`, `--offline-out`, `--offline-stems <prefix>`, `--dump-features <csv>`, `--dump-events`, `--record <out.wav>` |
+| **MIDI** | `--midi-out <virtual\|substr>`, `--midi-in <all\|substr>`, `--midi-in-ch <all\|1..16>`, `--midi-ch`, `--midi-drum-ch`, `--midi-tonal-ch`, `--midi-retrigger-st` (defaults to `1.0` for `scat`), `--midi-kick/snare/hat`, `--bypass-cc`, `--bypass-cc-mode <toggle\|hold>`, `--bypass-note <0..127>`, `--dry-cc`, `--perc-mute-cc`, `--tonal-mute-cc`, `--sub-cc`, `--drone-hz-cc`, `--kick/snare/hat-*-cc`, `--perc-thresh-cc`, `--kick-thresh-cc`, `--snare-thresh-cc`, `--hat-thresh-cc`, `--formant-shift-cc`, `--resonator-q-cc`, `--voice-cc`, Program Change preset switching |
+| **Accessibility & Telemetry** | `--meter` (opt-in 10 Hz status line with raw ADC peak + 1.5 s peak-hold on IN/OUT/GR), `--hotkeys` (clean own-line deltas even with `--meter`; `h` cheat sheet, `?` full status), `--ready-chime` |
+| **Profiles & Offline** | `--profile <name>`, `--save-profile <name>`, `--offline-in`, `--offline-out`, `--offline-stems <prefix>`, `--dump-features <csv>`, `--dump-events`, `--hop-ms <ms>`, `--record <out.wav>` |
 
 ## Live `--hotkeys` Reference
 
@@ -101,11 +100,12 @@ sudo make install         # macOS (or `sudo make install-dsp` on Linux)
 | `p` / `t` / `b` | Toggle percussion mute / tonal mute / breath bypass |
 | `v` | Cycle synth voice (`saw` → `sub` → `keys` → `harmonic` → `drone`) |
 | `,` / `.` | Previous / next preset |
+| `l` / `L` | Toggle lock-timbre (preserve voice/formants/levels across preset switches) |
 | `[` / `]` | Dry mix `-0.1` / `+0.1` |
 | `-` / `=` (`+`) | Input gain `-3 dB` / `+3 dB` |
 | `s` / `S` | Sub-octave level `-0.1` / `+0.1` |
 | `k` / `K` | Percussion bus level `-0.1` / `+0.1` |
-| `l` / `L` | Tonal bus level `-0.1` / `+0.1` |
+| `u` / `U` | Tonal bus level `-0.1` / `+0.1` |
 | `f` / `F` | Formant shift `-1 st` / `+1 st` |
 | `r` / `R` | Resonator Q `-0.2` / `+0.2` |
 | `d` / `D` | Drone level `-0.05` / `+0.05` |

@@ -21,35 +21,63 @@ jobs:
           cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release -DVT_BUILD_SHARED=ON
           cmake --build build-cmake -j
           ctest --test-dir build-cmake --output-on-failure
-      - name: Build native SwiftUI app & AudioUnit v2
+      - name: Build Universal macOS 13+ app, AudioUnit v2 & VST3
+        env:
+          VT_CODESIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID || '-' }}
         run: |
+          chmod +x packaging/macos/*.sh
           ./packaging/macos/build_app.sh dist/VoiceTransducer.app
           ./packaging/macos/build_au.sh dist/VoiceTransducer.component
+          ./packaging/macos/build_vst3.sh dist/VoiceTransducer.vst3
+          ./build/tests/test_vst3_host dist/VoiceTransducer.vst3/Contents/MacOS/VoiceTransducer
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           rm -rf "$HOME/Library/Audio/Plug-Ins/Components/VoiceTransducer.component"
           cp -R dist/VoiceTransducer.component "$HOME/Library/Audio/Plug-Ins/Components/"
           auval -v aufx VTrd ClBu
+      - name: Build Universal .pkg & .dmg (with optional notarization)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          ./packaging/macos/build_pkg.sh dist
+          VT_VERSION="$(sed -n 's/^#define VT_VERSION_STRING "\([^"]*\)"/\1/p' src/dsp/vt_c_api.h)"
+          if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+            xcrun notarytool submit "dist/VoiceTransducer-${VT_VERSION}-macos-universal.dmg" \
+              --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "dist/VoiceTransducer-${VT_VERSION}-macos-universal.dmg"
+            xcrun notarytool submit "dist/VoiceTransducer-${VT_VERSION}-macos-universal.pkg" \
+              --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "dist/VoiceTransducer-${VT_VERSION}-macos-universal.pkg"
+          else
+            echo "Skipping Apple notarization (secrets not configured); artifacts are ad-hoc signed."
+          fi
       - name: Package release artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          mkdir -p dist-cli
+          mkdir -p dist-cli/bin dist-cli/lib/pkgconfig dist-cli/include
           cmake --install build-cmake --prefix dist-cli-cmake
-          mkdir -p dist-cli/lib dist-cli/include
+          cp voice-transducer vt-offline dist-cli/bin/
           cp voice-transducer vt-offline LICENSE README.md CHANGELOG.md dist-cli/
           cp -R dist-cli-cmake/lib/* dist-cli/lib/
           cp -R dist-cli-cmake/include/* dist-cli/include/
           sed -e "s|^prefix=.*|prefix=/usr/local|" dist-cli-cmake/lib/pkgconfig/voice-transducer.pc > dist-cli/lib/pkgconfig/voice-transducer.pc
           tar -czf voice-transducer-macos-arm64.tar.gz -C dist-cli .
-          (cd dist && zip -r -y ../VoiceTransducer-macos-arm64.app.zip VoiceTransducer.app)
-          (cd dist && zip -r -y ../VoiceTransducer-AU-macos-arm64.component.zip VoiceTransducer.component)
+          (cd dist && zip -r -y ../VoiceTransducer-macos-universal.app.zip VoiceTransducer.app)
+          (cd dist && zip -r -y ../VoiceTransducer-AU-macos-universal.component.zip VoiceTransducer.component)
+          (cd dist && zip -r -y ../VoiceTransducer-VST3-macos-universal.vst3.zip VoiceTransducer.vst3)
       - name: Attach macOS artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
             voice-transducer-macos-arm64.tar.gz
-            VoiceTransducer-macos-arm64.app.zip
-            VoiceTransducer-AU-macos-arm64.component.zip
+            VoiceTransducer-macos-universal.app.zip
+            VoiceTransducer-AU-macos-universal.component.zip
+            VoiceTransducer-VST3-macos-universal.vst3.zip
+            dist/VoiceTransducer-*-macos-universal.dmg
+            dist/VoiceTransducer-*-macos-universal.pkg
 
   linux-portable-dsp:
     runs-on: ubuntu-latest
@@ -57,20 +85,23 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test portable libdsp + vt-offline (Make)
-        run: make CXX=g++ libdsp.a vt-offline c-example test-dsp
-      - name: Build and test portable libdsp + vt-offline (CMake)
+      - name: Install ALSA development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Build and test ALSA host + libvoice_transducer_dsp + vt-offline + VST3 (Make)
+        run: make all test
+      - name: Build and test portable DSP + ALSA + VST3 (CMake)
         run: |
           cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release -DVT_BUILD_SHARED=ON
           cmake --build build-cmake -j
           ctest --test-dir build-cmake --output-on-failure
-      - name: Package Linux offline tarball
+      - name: Package Linux tarball (ALSA live CLI + vt-offline + VST3)
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          mkdir -p dist-linux
+          mkdir -p dist-linux/bin dist-linux/lib/pkgconfig dist-linux/include
           cmake --install build-cmake --prefix dist-linux-cmake
-          mkdir -p dist-linux/lib dist-linux/include
-          cp vt-offline LICENSE README.md CHANGELOG.md dist-linux/
+          cp build-cmake/voice-transducer build-cmake/vt-offline dist-linux/bin/
+          cp -R build-cmake/VoiceTransducer.vst3 dist-linux/
+          cp LICENSE README.md CHANGELOG.md dist-linux/
           cp -R dist-linux-cmake/lib/* dist-linux/lib/
           cp -R dist-linux-cmake/include/* dist-linux/include/
           sed -e "s|^prefix=.*|prefix=/usr/local|" dist-linux-cmake/lib/pkgconfig/voice-transducer.pc > dist-linux/lib/pkgconfig/voice-transducer.pc
@@ -98,7 +129,7 @@ jobs:
         run: |
           cmake -B build-win -DCMAKE_BUILD_TYPE=Release
           cmake --build build-win --config Release -j
-      - name: Run tests
+      - name: Run tests (including VST3 host validator)
         run: ctest --test-dir build-win -C Release --output-on-failure
       - name: Package Windows release zip
         if: startsWith(github.ref, 'refs/tags/v')
@@ -107,6 +138,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item build-win/Release/voice-transducer.exe dist-win/
           Copy-Item build-win/Release/vt-offline.exe dist-win/
+          Copy-Item -Recurse build-win/VoiceTransducer.vst3 dist-win/
           Copy-Item LICENSE, README.md dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath voice-transducer-windows-x64.zip -Force
       - name: Attach Windows artifact to GitHub Release

@@ -475,7 +475,7 @@ void print_usage(const char* prog) {
         "  --list-presets              List presets with descriptions\n"
         "  --in <substr|index>         Select capture device (default: system default)\n"
         "  --out <substr|index>        Select render device (default: system default)\n"
-        "  --in-ch <1..N>              Select 1-based capture channel (default: mono downmix)\n"
+        "  --in-ch <1..N|0|all>        Capture channel (default: Ch 1 on multi-ch; 0/all downmixes)\n"
         "  --midi-out <substr|index>   Emit drum (ch 1) & tonal MIDI via winmm\n"
         "  --preset <name>             Apply named preset (applied before overrides)\n"
         "  --dry-mix <0..1>            Dry voice monitor blend (default: 0.0)\n"
@@ -492,6 +492,7 @@ int main(int argc, char* argv[]) {
     std::string out_query;
     std::string midi_out_query;
     uint32_t in_ch = 0;
+    bool in_ch_explicit = false;
     bool list_devices = false;
     bool list_midi = false;
     bool list_presets = false;
@@ -541,8 +542,11 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--in-ch") {
             std::string val;
             if (!need("--in-ch", val)) return 1;
-            if (!parse_u32_strict(val, in_ch) || in_ch < 1 || in_ch > 128) {
-                std::fprintf(stderr, "Error: invalid --in-ch value '%s' (expected 1..128)\n", val.c_str());
+            in_ch_explicit = true;
+            if (val == "all" || val == "0") {
+                in_ch = 0;
+            } else if (!parse_u32_strict(val, in_ch) || in_ch < 1 || in_ch > 128) {
+                std::fprintf(stderr, "Error: invalid --in-ch value '%s' (expected 0, all, or 1..128)\n", val.c_str());
                 return 1;
             }
         } else if (arg == "--dry-mix") {
@@ -657,6 +661,14 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (!in_ch_explicit && cap_fmt->nChannels >= 2) {
+        in_ch = 1;  // Smart default: isolate vocal mic on Channel 1 instead of summing all channels.
+        std::fprintf(stderr, "Info: Defaulting capture to Channel 1 on '%s' (%u ch). Pass --in-ch 0 (or all) to downmix.\n",
+                     cap_name.c_str(), static_cast<unsigned>(cap_fmt->nChannels));
+    } else if (in_ch == 0 && cap_fmt->nChannels > 2) {
+        std::fprintf(stderr, "Warning: Mono-summing %u input channels on '%s' (--in-ch all).\n",
+                     static_cast<unsigned>(cap_fmt->nChannels), cap_name.c_str());
+    }
     if (in_ch > static_cast<uint32_t>(cap_fmt->nChannels)) {
         std::fprintf(stderr, "Error: Requested --in-ch %u exceeds capture device channels (%u).\n",
                      static_cast<unsigned>(in_ch), static_cast<unsigned>(cap_fmt->nChannels));

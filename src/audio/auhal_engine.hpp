@@ -258,7 +258,8 @@ private:
 enum class StemLayout : uint8_t {
     Stereo12 = 0,  // 12 ch: mix L/R, kick L/R, snare L/R, hat L/R, tonal L/R, dry L/R
     Mono6 = 1,     // 6 ch: mix, kick, snare, hat, tonal, dry
-    Compact4 = 2   // 4 ch: kick, snare, hat, tonal (mono; fits cleanly on BlackHole 3-6)
+    Compact4 = 2,  // 4 ch: kick, snare, hat, tonal (mono; fits cleanly on BlackHole 3-6)
+    Stereo8 = 3    // 8 ch: kick L/R, snare L/R, hat L/R, tonal L/R (omits mix & dry)
 };
 
 struct AuhalConfig {
@@ -306,6 +307,7 @@ struct AuhalStats {
     double avg_callback_ms = 0.0;
     float peak_abs = 0.0f;
     float in_rms = 0.0f;
+    float in_raw_peak_abs = 0.0f;
     float in_clean_rms = 0.0f;
     float in_clean_peak_abs = 0.0f;
     float gate_gain = 1.0f;
@@ -611,6 +613,7 @@ private:
     std::atomic<uint64_t> total_callback_ns_{0};
     std::atomic<float> peak_abs_{0.0f};
     std::atomic<float> in_rms_{0.0f};
+    std::atomic<float> in_raw_peak_abs_{0.0f};
     std::atomic<float> in_clean_rms_{0.0f};
     std::atomic<float> in_clean_peak_abs_{0.0f};
     std::atomic<float> gate_gain_{1.0f};

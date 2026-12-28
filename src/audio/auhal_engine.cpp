@@ -15,6 +15,14 @@
 namespace vt {
 namespace {
 
+inline void disable_denormals_rt() noexcept {
+#if defined(FE_DFL_DISABLE_DENORMS_ENV)
+    fesetenv(FE_DFL_DISABLE_DENORMS_ENV);
+#elif defined(FE_DFL_DISABLE_SSE_DENORMS_ENV)
+    fesetenv(FE_DFL_DISABLE_SSE_DENORMS_ENV);
+#endif
+}
+
 bool supports_sample_rate(const AudioDeviceInfo& dev, double target_sr) {
     for (double r : dev.available_sample_rates) {
         if (std::abs(r - target_sr) < 0.5) {
@@ -543,6 +551,7 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
     total_callback_ns_.store(0, std::memory_order_relaxed);
     peak_abs_.store(0.0f, std::memory_order_relaxed);
     in_rms_.store(0.0f, std::memory_order_relaxed);
+    in_raw_peak_abs_.store(0.0f, std::memory_order_relaxed);
     in_clean_rms_.store(0.0f, std::memory_order_relaxed);
     in_clean_peak_abs_.store(0.0f, std::memory_order_relaxed);
     gate_gain_.store(1.0f, std::memory_order_relaxed);
@@ -675,6 +684,7 @@ AuhalStats AuhalEngine::snapshot_stats() const noexcept {
                             : 0.0;
     s.peak_abs = peak_abs_.load(std::memory_order_relaxed);
     s.in_rms = in_rms_.load(std::memory_order_relaxed);
+    s.in_raw_peak_abs = in_raw_peak_abs_.load(std::memory_order_relaxed);
     s.in_clean_rms = in_clean_rms_.load(std::memory_order_relaxed);
     s.in_clean_peak_abs = in_clean_peak_abs_.load(std::memory_order_relaxed);
     s.gate_gain = gate_gain_.load(std::memory_order_relaxed);
@@ -731,7 +741,7 @@ OSStatus AuhalEngine::handle_input(AudioUnitRenderActionFlags* io_action_flags,
                                    const AudioTimeStamp* in_time_stamp,
                                    UInt32 in_bus_number,
                                    UInt32 in_number_frames) noexcept {
-    fesetenv(FE_DFL_DISABLE_DENORMS_ENV);
+    disable_denormals_rt();
     if (!running_.load(std::memory_order_acquire) || in_unit_ == nullptr) {
         return noErr;
     }
@@ -827,12 +837,14 @@ OSStatus AuhalEngine::handle_input(AudioUnitRenderActionFlags* io_action_flags,
 
     const size_t frames = static_cast<size_t>(in_number_frames);
     float in_sum_sq = 0.0f;
+    float in_raw_peak = 0.0f;
     if (selected_in_ch_ >= 1 && selected_in_ch_ <= in_channels_) {
         const auto* ch_ptr = static_cast<const float*>(abl->mBuffers[selected_in_ch_ - 1].mData);
         for (size_t i = 0; i < frames; ++i) {
             const float v = std::isfinite(ch_ptr[i]) ? ch_ptr[i] : 0.0f;
             mono_scratch_[i] = v;
             in_sum_sq += v * v;
+            in_raw_peak = std::max(in_raw_peak, std::abs(v));
         }
     } else {
         const float inv_ch = 1.0f / static_cast<float>(in_channels_);
@@ -846,6 +858,7 @@ OSStatus AuhalEngine::handle_input(AudioUnitRenderActionFlags* io_action_flags,
             const float m = sum * inv_ch;
             mono_scratch_[i] = m;
             in_sum_sq += m * m;
+            in_raw_peak = std::max(in_raw_peak, std::abs(m));
         }
     }
 
@@ -995,6 +1008,7 @@ OSStatus AuhalEngine::handle_input(AudioUnitRenderActionFlags* io_action_flags,
     rt_output_non_finite_ += block_non_finite;
     update_atomic_max(peak_abs_, std::max(block_peak, sm.peak_abs));
     in_rms_.store(std::sqrt(in_sum_sq / static_cast<float>(frames)), std::memory_order_relaxed);
+    in_raw_peak_abs_.store(in_raw_peak, std::memory_order_relaxed);
     in_clean_rms_.store(std::sqrt(in_clean_sum_sq / static_cast<float>(frames)), std::memory_order_relaxed);
     in_clean_peak_abs_.store(in_clean_peak, std::memory_order_relaxed);
     gate_gain_.store(dsp_engine_.last_gate_gain(), std::memory_order_relaxed);
@@ -1026,7 +1040,7 @@ OSStatus AuhalEngine::handle_output(OutputStream& stream,
                                     AudioUnitRenderActionFlags* io_action_flags,
                                     UInt32 in_number_frames,
                                     AudioBufferList* io_data) noexcept {
-    fesetenv(FE_DFL_DISABLE_DENORMS_ENV);
+    disable_denormals_rt();
     if (io_data == nullptr || in_number_frames == 0) {
         return noErr;
     }
@@ -1041,13 +1055,20 @@ OSStatus AuhalEngine::handle_output(OutputStream& stream,
             const uint32_t s0 = stream.start_ch_0based;
             const uint32_t span = (stream.stem_layout == StemLayout::Compact4)
                                       ? 4u
-                                      : ((stream.stem_layout == StemLayout::Mono6) ? 6u : 12u);
+                                      : ((stream.stem_layout == StemLayout::Mono6)
+                                             ? 6u
+                                             : ((stream.stem_layout == StemLayout::Stereo8) ? 8u : 12u));
             auto pack_vals = [&](const StemOutputs& st, float vals[12]) noexcept {
                 if (stream.stem_layout == StemLayout::Compact4) {
                     vals[0] = 0.5f * (st.kick.l + st.kick.r);
                     vals[1] = 0.5f * (st.snare.l + st.snare.r);
                     vals[2] = 0.5f * (st.hat.l + st.hat.r);
                     vals[3] = 0.5f * (st.tonal.l + st.tonal.r);
+                } else if (stream.stem_layout == StemLayout::Stereo8) {
+                    vals[0] = st.kick.l;  vals[1] = st.kick.r;
+                    vals[2] = st.snare.l; vals[3] = st.snare.r;
+                    vals[4] = st.hat.l;   vals[5] = st.hat.r;
+                    vals[6] = st.tonal.l; vals[7] = st.tonal.r;
                 } else if (stream.stem_layout == StemLayout::Mono6) {
                     vals[0] = 0.5f * (st.mix.l + st.mix.r);
                     vals[1] = 0.5f * (st.kick.l + st.kick.r);

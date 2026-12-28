@@ -157,6 +157,8 @@ void TonalTracker::set_f0_range(float min_f0_hz, float max_f0_hz) noexcept {
     tau_max_ = static_cast<int>(clampf(static_cast<float>(std::floor(sample_rate_ / min_f0_hz_)),
                                        static_cast<float>(tau_min_ + 2),
                                        static_cast<float>(max_allowed_tau)));
+    onset_snap_window_samples_ = std::max(hop_size_,
+                                          static_cast<int>(std::lround((min_f0_hz_ < 75.0f ? 0.022f : 0.010f) * sample_rate_)));
 }
 
 void TonalTracker::reset() noexcept {
@@ -384,16 +386,31 @@ void TonalTracker::run_cmndf_hop() noexcept {
     const bool in_band_enter = (env_ > enter_rms_thresh_) && (bp_rms_ > 0.20f * env_);
     const bool in_band_exit = (env_ < exit_rms_thresh_) || (bp_rms_ < 0.12f * env_);
     const bool full_window_ready = (active_samples_ >= tau_max_ + window_size_);
+    const float d_scale = clampf(voicing_d_prime_exit_ / 0.30f, 1.0f, 1.85f);
+    const float full_enter_thresh = clampf(0.14f * d_scale, 0.14f, 0.28f);
+    const float full_marginal_thresh = clampf(0.20f * d_scale, 0.20f, 0.36f);
+    const int low_f0_tau_floor = static_cast<int>(sample_rate_ / 160.0f);
+    const bool sub75_tentative_ready = (min_f0_hz_ < 75.0f) &&
+                                       (active_samples_ >= static_cast<int>(sample_rate_ / 75.0f) + window_size_) &&
+                                       !truncated_boundary &&
+                                       (best_tau >= low_f0_tau_floor) &&
+                                       (best_tau < eff_tau_max - 8);
     const bool was_voiced = voiced_;
     if (!voiced_) {
         if (!post_suppress_guard_ && in_band_enter) {
             // Before full fundamental history is available, require very clean periodicity (< 0.035f)
-            // so marginal F1 formant dips (e.g. 500 Hz on an 80 Hz vowel) cannot false-lock before f0 completes a cycle.
-            const float enter_thresh = full_window_ready ? 0.14f : 0.035f;
+            // for higher dips so F1 formants cannot false-lock, while allowing earlier tentative lock
+            // once a genuine sub-75 Hz cycle completes. Entry scales proportionally with voicing_d_prime_exit_.
+            float enter_thresh = 0.035f;
+            if (full_window_ready) {
+                enter_thresh = full_enter_thresh;
+            } else if (sub75_tentative_ready) {
+                enter_thresh = std::min(0.16f, 0.08f * d_scale);
+            }
             if (d_prime_min_ < enter_thresh) {
                 voiced_ = true;
                 marginal_samples_ = 0;
-            } else if (full_window_ready && d_prime_min_ < 0.20f) {
+            } else if (full_window_ready && d_prime_min_ < full_marginal_thresh) {
                 marginal_samples_ += hop_size_;
                 if (marginal_samples_ >= marginal_threshold_samples_) {
                     voiced_ = true;
