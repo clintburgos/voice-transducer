@@ -1,0 +1,7 @@
+/build/
+/voice-transducer
+*.o
+*.d
+*.a
+*.dSYM/
+.DS_Store
