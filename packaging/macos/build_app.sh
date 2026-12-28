@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
-# Bundles the compiled voice-transducer binary into a minimal clickable macOS .app launcher with microphone permission metadata.
+# Compiles the real native SwiftUI VoiceTransducer.app bundle (no osascript/Terminal wrapper) and signs it ad-hoc.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="${1:-$ROOT_DIR/dist/VoiceTransducer.app}"
-BIN_SRC="$ROOT_DIR/voice-transducer"
+BUILD_DIR="$ROOT_DIR/build/app"
 
-if [[ ! -x "$BIN_SRC" ]]; then
-    echo "Building voice-transducer..."
-    make -C "$ROOT_DIR" all
-fi
+mkdir -p "$BUILD_DIR" "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$BIN_SRC" "$APP_DIR/Contents/MacOS/voice-transducer-bin"
+echo "Building libdsp.a..."
+make -C "$ROOT_DIR" libdsp.a
 
-cat > "$APP_DIR/Contents/MacOS/launcher" << 'EOF'
-#!/usr/bin/env bash
-DIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="$DIR/voice-transducer-bin"
-osascript -e "tell application \"Terminal\"
-    activate
-    do script \"clear; '$BIN' --check-setup; echo ''; echo 'Starting voice-transducer with live meter & hotkeys (m=mute, p=drums, t=tonal, [/]=dry, -/+=gain, q=quit)...'; '$BIN' --require-headphones --meter --hotkeys || echo 'Safety stop: plug in wired headphones and reopen VoiceTransducer.app to avoid speaker feedback.'\"
-end tell"
-EOF
-chmod +x "$APP_DIR/Contents/MacOS/launcher"
+echo "Compiling AUHAL host shim..."
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$ROOT_DIR/src" -c "$ROOT_DIR/src/audio/device_registry.cpp" -o "$BUILD_DIR/device_registry.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$ROOT_DIR/src" -c "$ROOT_DIR/src/audio/midi_io.cpp" -o "$BUILD_DIR/midi_io.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$ROOT_DIR/src" -c "$ROOT_DIR/src/audio/auhal_engine.cpp" -o "$BUILD_DIR/auhal_engine.o"
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I"$ROOT_DIR/src" -c "$ROOT_DIR/src/app/vt_host_shim.cpp" -o "$BUILD_DIR/vt_host_shim.o"
+
+echo "Compiling native SwiftUI app..."
+swiftc -O -parse-as-library \
+    -import-objc-header "$ROOT_DIR/src/app/vt_host_shim.h" \
+    "$ROOT_DIR/src/app/VoiceTransducerApp.swift" \
+    "$BUILD_DIR/vt_host_shim.o" \
+    "$BUILD_DIR/auhal_engine.o" \
+    "$BUILD_DIR/midi_io.o" \
+    "$BUILD_DIR/device_registry.o" \
+    "$ROOT_DIR/build/libdsp.a" \
+    -lc++ \
+    -framework SwiftUI -framework AppKit -framework AVFoundation \
+    -framework CoreAudio -framework AudioUnit -framework AudioToolbox \
+    -framework CoreFoundation -framework CoreMIDI \
+    -o "$APP_DIR/Contents/MacOS/VoiceTransducer"
 
 cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,22 +39,28 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
 <dict>
     <key>CFBundleName</key>
     <string>VoiceTransducer</string>
+    <key>CFBundleDisplayName</key>
+    <string>Voice Transducer</string>
     <key>CFBundleIdentifier</key>
     <string>com.clintburgos.voice-transducer</string>
     <key>CFBundleVersion</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleExecutable</key>
-    <string>launcher</string>
+    <string>VoiceTransducer</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>voice-transducer captures live microphone audio for real-time vocal and beatbox synthesis.</string>
+    <string>Voice Transducer captures live microphone audio for real-time vocal and beatbox synthesis.</string>
 </dict>
 </plist>
 EOF
 
-echo "Built $APP_DIR"
+echo "Ad-hoc signing $APP_DIR..."
+codesign --force --deep --sign - "$APP_DIR"
+echo "Built native SwiftUI app: $APP_DIR"

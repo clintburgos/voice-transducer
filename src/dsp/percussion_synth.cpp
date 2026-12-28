@@ -131,6 +131,22 @@ void PercussionSynth::configure(float sample_rate,
     reset();
 }
 
+void PercussionSynth::set_tuning(float kick_freq_hz,
+                                 float kick_decay_ms,
+                                 float snare_freq_hz,
+                                 float snare_decay_ms,
+                                 float hat_decay_ms) noexcept {
+    kick_base_freq_ = std::isfinite(kick_freq_hz) ? clampf(kick_freq_hz, 25.0f, 120.0f) : 48.0f;
+    snare_base_freq_ = std::isfinite(snare_freq_hz) ? clampf(snare_freq_hz, 100.0f, 400.0f) : 185.0f;
+    const float k_dec_s = std::isfinite(kick_decay_ms) ? clampf(kick_decay_ms * 0.001f, 0.030f, 0.600f) : 0.140f;
+    const float s_dec_s = std::isfinite(snare_decay_ms) ? clampf(snare_decay_ms * 0.001f, 0.020f, 0.400f) : 0.075f;
+    hat_base_decay_s_ = std::isfinite(hat_decay_ms) ? clampf(hat_decay_ms * 0.001f, 0.010f, 0.200f) : 0.038f;
+    kick_amp_decay_ = exp_decay(k_dec_s, sample_rate_);
+    snare_body_decay_ = exp_decay(std::max(0.015f, s_dec_s * 0.56f), sample_rate_);
+    snare_noise_decay_ = exp_decay(s_dec_s, sample_rate_);
+    hat_decay_ = exp_decay(hat_base_decay_s_, sample_rate_);
+}
+
 void PercussionSynth::reset() noexcept {
     kick_rng_ = kKickSeed;
     snare_rng_ = kSnareSeed;

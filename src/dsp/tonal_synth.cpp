@@ -76,6 +76,18 @@ void TonalSynth::configure(float sample_rate,
     reset();
 }
 
+void TonalSynth::set_formant_shift(float shift) noexcept {
+    formant_shift_ = std::isfinite(shift) ? clampf(shift, 0.5f, 2.0f) : 1.0f;
+}
+
+void TonalSynth::set_resonator_q_scale(float q_scale) noexcept {
+    q_scale_ = std::isfinite(q_scale) ? clampf(q_scale, 0.25f, 4.0f) : 1.0f;
+}
+
+void TonalSynth::set_breath_gain(float gain) noexcept {
+    breath_gain_ = std::isfinite(gain) ? clampf(gain, 0.0f, 2.0f) : 1.0f;
+}
+
 void TonalSynth::set_sub_level(float sub_level) noexcept {
     sub_level_ = std::isfinite(sub_level) ? clampf(sub_level, 0.0f, 2.0f) : 0.25f;
 }

@@ -245,7 +245,9 @@ void test_cli_smoke() {
                 const std::string body(buf, n);
                 VT_CHECK_MSG(body.find("dry_mix=0.2\n") != std::string::npos,
                              "Explicit --dry-mix 0.2 was clobbered by --preset vocal-coach:\n%s", body.c_str());
-                VT_CHECK_MSG(body.find("formant_shift=") != std::string::npos && body.find("midi_ch=") != std::string::npos,
+                VT_CHECK_MSG(body.find("formant_shift=") != std::string::npos && body.find("midi_ch=") != std::string::npos &&
+                             body.find("tonal_mute_cc=") != std::string::npos && body.find("kick_hz_cc=") != std::string::npos &&
+                             body.find("voice_cc=") != std::string::npos,
                              "Saved profile missing extended fields:\n%s", body.c_str());
             }
             std::remove(ppath.c_str());
@@ -297,6 +299,64 @@ void test_cli_smoke() {
     std::remove(in_wav.c_str());
     std::remove(out_wav.c_str());
     std::remove(out_csv.c_str());
+
+    // Portable vt-offline multichannel --in-ch, --offline-stems, and --dump-features verification.
+    const std::string off_in = "/tmp/vt_off_2ch.wav";
+    const std::string off_pfx = "/tmp/vt_off_stem";
+    const std::string off_csv = "/tmp/vt_off_feat.csv";
+    const std::string off_ch2 = "/tmp/vt_off_ch2.wav";
+    std::vector<vt::StereoSample> two_ch(4096);
+    for (size_t i = 0; i < two_ch.size(); ++i) {
+        const float v = 0.45f * std::sin(vt::kTwoPi * 220.0f * static_cast<float>(i) / 48000.0f);
+        two_ch[i] = vt::StereoSample{v, 0.0f};  // ch1 = sine, ch2 = silence
+    }
+    VT_CHECK(vt::write_wav_stereo_f32(off_in, 48000, two_ch.data(), two_ch.size(), wav_err));
+
+    auto run_off = [&](const std::string& args, std::string& o) -> int {
+        o.clear();
+        const std::string cmd = "./vt-offline " + args + " 2>&1";
+        FILE* p = popen(cmd.c_str(), "r");
+        if (!p) return -1;
+        char b[512];
+        while (std::fgets(b, sizeof(b), p)) o += b;
+        int st = pclose(p);
+        return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    };
+
+    const int rc_vto1 = run_off("--offline-in " + off_in + " --in-ch 1 --offline-stems " + off_pfx +
+                                " --dump-features " + off_csv + " --hop-ms 5 --preset bass-sub", out);
+    VT_CHECK_MSG(rc_vto1 == 0 && out.find("Offline complete") != std::string::npos,
+                 "vt-offline ch1 failed (rc=%d): %s", rc_vto1, out.c_str());
+    for (const char* sfx : {"_mix.wav", "_kick.wav", "_snare.wav", "_hat.wav", "_tonal.wav", "_dry.wav"}) {
+        const std::string p = off_pfx + sfx;
+        FILE* sf = std::fopen(p.c_str(), "rb");
+        VT_CHECK_MSG(sf != nullptr, "Missing vt-offline stem: %s", p.c_str());
+        if (sf) std::fclose(sf);
+        std::remove(p.c_str());
+    }
+    {
+        FILE* cf = std::fopen(off_csv.c_str(), "r");
+        VT_CHECK(cf != nullptr);
+        if (cf) {
+            char hdr[256]{};
+            VT_CHECK(std::fgets(hdr, sizeof(hdr), cf) != nullptr);
+            std::fclose(cf);
+            const std::string h(hdr);
+            VT_CHECK_MSG(h.find("suppress_tonal") != std::string::npos &&
+                         h.find("new_onset") != std::string::npos &&
+                         h.find("accent") != std::string::npos,
+                         "vt-offline CSV missing required columns: %s", h.c_str());
+        }
+    }
+    const int rc_vto2 = run_off("--offline-in " + off_in + " --in-ch 2 --offline-out " + off_ch2 + " --preset bass-sub", out);
+    VT_CHECK_MSG(rc_vto2 == 0 && out.find("peak=0.0000") != std::string::npos,
+                 "vt-offline ch2 (silent channel) was not silent: %s", out.c_str());
+    const int rc_vto3 = run_off("--offline-in " + off_in + " --in-ch 3 --offline-out " + off_ch2, out);
+    VT_CHECK_MSG(rc_vto3 != 0, "vt-offline --in-ch 3 should fail for 2ch WAV");
+
+    std::remove(off_in.c_str());
+    std::remove(off_csv.c_str());
+    std::remove(off_ch2.c_str());
 }
 
 }  // namespace

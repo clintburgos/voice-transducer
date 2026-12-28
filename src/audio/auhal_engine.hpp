@@ -259,11 +259,14 @@ struct AuhalConfig {
     AudioDeviceInfo input_device;
     AudioDeviceInfo output_device;
     std::optional<AudioDeviceInfo> aux_output_device;
+    bool no_primary_out = false;     // Run aux output only (avoids comb filtering with DAW monitoring)
     uint32_t buffer_frames = 64;
     double sample_rate = 48000.0;
     bool follow_clock = false;
     uint32_t in_channel_1based = 0;  // 0 = average all channels, 1..N = single channel
-    bool stems_mode = false;         // Route mix/kick/snare/hat/tonal/dry to aux ch 1..12
+    uint32_t out_channel_1based = 1; // 1..N = starting stereo channel pair on primary output
+    bool stems_mode = false;         // Route mix/kick/snare/hat/tonal/dry to aux ch start..start+11
+    uint32_t stem_start_ch_1based = 1;
     bool enable_midi_events = false;
     MidiOutConfig midi_out{};
     bool enable_record_ring = false;
@@ -275,13 +278,15 @@ struct AuhalConfig {
 struct AuhalStats {
     double engine_sr = 48000.0;
     double actual_in_sr = 48000.0;
-    double actual_out_sr = 48000.0;
+    double actual_out_sr = 0.0;
     double actual_aux_sr = 0.0;
     uint32_t actual_in_frames = 64;
-    uint32_t actual_out_frames = 64;
+    uint32_t actual_out_frames = 0;
     uint32_t actual_aux_frames = 0;
-    size_t target_prefill_primary = 128;
+    size_t target_prefill_primary = 0;
     size_t target_prefill_aux = 0;
+    bool has_primary = true;
+    bool clock_mismatch = false;
     uint64_t input_callbacks = 0;
     uint64_t output_callbacks = 0;
     uint64_t aux_callbacks = 0;
@@ -293,6 +298,10 @@ struct AuhalStats {
     double avg_callback_ms = 0.0;
     float peak_abs = 0.0f;
     float in_rms = 0.0f;
+    float in_clean_rms = 0.0f;
+    float in_clean_peak_abs = 0.0f;
+    float gate_gain = 1.0f;
+    float gr_db = 0.0f;
     float out_rms = 0.0f;
     uint64_t non_finite_count = 0;
     uint64_t clipped_count = 0;
@@ -326,15 +335,76 @@ public:
     bool device_lost() const noexcept { return device_lost_.load(std::memory_order_acquire); }
     bool sample_rate_changed() const noexcept { return sr_changed_.load(std::memory_order_acquire); }
 
-    // Lock-free runtime parameter setters (safe from main/MIDI thread).
+    // Lock-free runtime parameter setters (safe from main/MIDI/UI thread).
     void set_bypass(bool bypass) noexcept { rt_bypass_.store(bypass, std::memory_order_relaxed); }
+    void set_bypass_mode(BypassMode mode) noexcept { rt_bypass_mode_.store(static_cast<int>(mode), std::memory_order_relaxed); }
     void set_perc_mute(bool mute) noexcept { rt_perc_mute_.store(mute, std::memory_order_relaxed); }
     void set_tonal_mute(bool mute) noexcept { rt_tonal_mute_.store(mute, std::memory_order_relaxed); }
+    void set_tonal_only(bool on) noexcept { rt_tonal_only_.store(on, std::memory_order_relaxed); }
+    void set_perc_only(bool on) noexcept { rt_perc_only_.store(on, std::memory_order_relaxed); }
+    void set_allow_overlap(bool on) noexcept { rt_allow_overlap_.store(on, std::memory_order_relaxed); }
     void set_dry_mix(float mix) noexcept { rt_dry_mix_.store(std::clamp(mix, 0.0f, 1.0f), std::memory_order_relaxed); }
     void set_input_gain(float lin) noexcept { rt_input_gain_.store(std::clamp(lin, 0.01f, 64.0f), std::memory_order_relaxed); }
+    void set_output_trim(float lin) noexcept { rt_output_trim_.store(std::clamp(lin, 0.01f, 16.0f), std::memory_order_relaxed); }
     void set_perc_level(float lvl) noexcept { rt_perc_level_.store(std::clamp(lvl, 0.0f, 2.0f), std::memory_order_relaxed); }
     void set_tonal_level(float lvl) noexcept { rt_tonal_level_.store(std::clamp(lvl, 0.0f, 2.0f), std::memory_order_relaxed); }
     void set_sub_level(float lvl) noexcept { rt_sub_level_.store(std::clamp(lvl, 0.0f, 2.0f), std::memory_order_relaxed); }
+    void set_voice(SynthVoice v) noexcept { rt_voice_.store(static_cast<int>(v), std::memory_order_relaxed); }
+    void set_formant_shift(float ratio) noexcept { rt_formant_shift_.store(std::clamp(ratio, 0.5f, 2.0f), std::memory_order_relaxed); }
+    void set_resonator_q_scale(float q) noexcept { rt_resonator_q_.store(std::clamp(q, 0.25f, 4.0f), std::memory_order_relaxed); }
+    void set_breath_gain(float g) noexcept { rt_breath_gain_.store(std::clamp(g, 0.0f, 2.0f), std::memory_order_relaxed); }
+    void set_breath_bypass(bool b) noexcept { rt_breath_bypass_.store(b, std::memory_order_relaxed); }
+    void set_drone(float hz, float level) noexcept {
+        rt_drone_hz_.store(std::max(0.0f, hz), std::memory_order_relaxed);
+        rt_drone_level_.store(std::clamp(level, 0.0f, 1.0f), std::memory_order_relaxed);
+        rt_drone_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void set_perc_thresh(float global_s, float kick_s, float snare_s, float hat_s, float cooldown_ms) noexcept {
+        rt_perc_thresh_.store(std::clamp(global_s, 0.1f, 4.0f), std::memory_order_relaxed);
+        rt_kick_thresh_.store(std::clamp(kick_s, 0.25f, 4.0f), std::memory_order_relaxed);
+        rt_snare_thresh_.store(std::clamp(snare_s, 0.25f, 4.0f), std::memory_order_relaxed);
+        rt_hat_thresh_.store(std::clamp(hat_s, 0.25f, 4.0f), std::memory_order_relaxed);
+        rt_perc_cooldown_ms_.store(std::clamp(cooldown_ms, 15.0f, 200.0f), std::memory_order_relaxed);
+        rt_thresh_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void set_drum_tuning(float kick_hz, float kick_dec_ms, float snare_hz, float snare_dec_ms, float hat_dec_ms) noexcept {
+        rt_kick_hz_.store(std::clamp(kick_hz, 25.0f, 120.0f), std::memory_order_relaxed);
+        rt_kick_decay_ms_.store(std::clamp(kick_dec_ms, 30.0f, 600.0f), std::memory_order_relaxed);
+        rt_snare_hz_.store(std::clamp(snare_hz, 100.0f, 400.0f), std::memory_order_relaxed);
+        rt_snare_decay_ms_.store(std::clamp(snare_dec_ms, 20.0f, 400.0f), std::memory_order_relaxed);
+        rt_hat_decay_ms_.store(std::clamp(hat_dec_ms, 10.0f, 200.0f), std::memory_order_relaxed);
+        rt_tuning_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void set_tonal_thresholds_db(float enter_db, float exit_db, float d_prime_exit) noexcept {
+        rt_tonal_enter_db_.store(std::clamp(enter_db, -80.0f, -10.0f), std::memory_order_relaxed);
+        rt_tonal_exit_db_.store(std::clamp(exit_db, -85.0f, -11.0f), std::memory_order_relaxed);
+        rt_voicing_d_prime_.store(std::clamp(d_prime_exit, 0.20f, 0.65f), std::memory_order_relaxed);
+        rt_tonal_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void set_f0_range(float min_f0_hz, float max_f0_hz) noexcept {
+        const float lo = std::clamp(min_f0_hz, 30.0f, 200.0f);
+        const float hi = std::clamp(max_f0_hz, std::max(200.0f, lo + 50.0f), 2000.0f);
+        rt_min_f0_hz_.store(lo, std::memory_order_relaxed);
+        rt_max_f0_hz_.store(hi, std::memory_order_relaxed);
+        rt_f0_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void apply_preset_config_rt(const EngineConfig& p) noexcept {
+        set_dry_mix(p.dry_mix);
+        set_tonal_only(p.tonal_only);
+        set_perc_only(p.perc_only);
+        set_allow_overlap(p.allow_overlap);
+        set_voice(p.voice);
+        set_formant_shift(p.formant_shift);
+        set_resonator_q_scale(p.resonator_q_scale);
+        set_breath_gain(p.breath_gain);
+        set_breath_bypass(p.breath_bypass);
+        set_sub_level(p.sub_level);
+        set_drone(p.drone_hz, p.drone_level);
+        set_perc_thresh(p.perc_thresh_scale, p.kick_thresh_scale, p.snare_thresh_scale, p.hat_thresh_scale, p.perc_cooldown_ms);
+        set_drum_tuning(p.kick_freq_hz, p.kick_decay_ms, p.snare_freq_hz, p.snare_decay_ms, p.hat_decay_ms);
+        set_tonal_thresholds_db(p.tonal_enter_db, p.tonal_exit_db, p.voicing_d_prime_exit);
+        set_f0_range(p.min_f0_hz, p.max_f0_hz);
+    }
 
     size_t drain_midi_events(MidiEvent* out, size_t max_count) noexcept {
         return midi_ring_.pop_batch(out, max_count);
@@ -354,6 +424,7 @@ private:
         AudioUnit unit = nullptr;
         AudioDeviceID device_id = 0;
         uint32_t channels = 0;
+        uint32_t start_ch_0based = 0;
         double actual_sr = 0.0;
         uint32_t actual_frames = 0;
         size_t target_prefill = 0;
@@ -437,20 +508,64 @@ private:
 
     OutputStream primary_;
     OutputStream aux_;
+    bool has_primary_ = true;
     bool has_aux_ = false;
     bool aux_stems_ = false;
+    bool clock_mismatch_ = false;
     bool enable_midi_events_ = false;
     bool enable_record_ring_ = false;
 
     // Lock-free runtime parameter atomics.
     std::atomic<bool> rt_bypass_{false};
+    std::atomic<int> rt_bypass_mode_{0};
     std::atomic<bool> rt_perc_mute_{false};
     std::atomic<bool> rt_tonal_mute_{false};
+    std::atomic<bool> rt_tonal_only_{false};
+    std::atomic<bool> rt_perc_only_{false};
+    std::atomic<bool> rt_allow_overlap_{false};
     std::atomic<float> rt_dry_mix_{0.0f};
     std::atomic<float> rt_input_gain_{1.0f};
+    std::atomic<float> rt_output_trim_{1.0f};
     std::atomic<float> rt_perc_level_{1.0f};
     std::atomic<float> rt_tonal_level_{1.0f};
     std::atomic<float> rt_sub_level_{0.25f};
+    std::atomic<int> rt_voice_{0};
+    std::atomic<float> rt_formant_shift_{1.0f};
+    std::atomic<float> rt_resonator_q_{1.0f};
+    std::atomic<float> rt_breath_gain_{1.0f};
+    std::atomic<bool> rt_breath_bypass_{false};
+
+    std::atomic<float> rt_drone_hz_{0.0f};
+    std::atomic<float> rt_drone_level_{0.0f};
+    std::atomic<uint32_t> rt_drone_gen_{0};
+    uint32_t seen_drone_gen_ = 0;
+
+    std::atomic<float> rt_perc_thresh_{1.0f};
+    std::atomic<float> rt_kick_thresh_{1.0f};
+    std::atomic<float> rt_snare_thresh_{1.0f};
+    std::atomic<float> rt_hat_thresh_{1.0f};
+    std::atomic<float> rt_perc_cooldown_ms_{35.0f};
+    std::atomic<uint32_t> rt_thresh_gen_{0};
+    uint32_t seen_thresh_gen_ = 0;
+
+    std::atomic<float> rt_kick_hz_{48.0f};
+    std::atomic<float> rt_kick_decay_ms_{140.0f};
+    std::atomic<float> rt_snare_hz_{185.0f};
+    std::atomic<float> rt_snare_decay_ms_{75.0f};
+    std::atomic<float> rt_hat_decay_ms_{38.0f};
+    std::atomic<uint32_t> rt_tuning_gen_{0};
+    uint32_t seen_tuning_gen_ = 0;
+
+    std::atomic<float> rt_tonal_enter_db_{-50.0f};
+    std::atomic<float> rt_tonal_exit_db_{-54.0f};
+    std::atomic<float> rt_voicing_d_prime_{0.30f};
+    std::atomic<uint32_t> rt_tonal_gen_{0};
+    uint32_t seen_tonal_gen_ = 0;
+
+    std::atomic<float> rt_min_f0_hz_{75.0f};
+    std::atomic<float> rt_max_f0_hz_{800.0f};
+    std::atomic<uint32_t> rt_f0_gen_{0};
+    uint32_t seen_f0_gen_ = 0;
 
     // MIDI emission state (RT-only except ring pop).
     SpscRing<MidiEvent, kMidiRingCapacity> midi_ring_;
@@ -470,6 +585,10 @@ private:
     std::atomic<uint64_t> total_callback_ns_{0};
     std::atomic<float> peak_abs_{0.0f};
     std::atomic<float> in_rms_{0.0f};
+    std::atomic<float> in_clean_rms_{0.0f};
+    std::atomic<float> in_clean_peak_abs_{0.0f};
+    std::atomic<float> gate_gain_{1.0f};
+    std::atomic<float> gr_db_{0.0f};
     std::atomic<float> out_rms_{0.0f};
     uint64_t rt_output_non_finite_{0};
     std::atomic<uint64_t> non_finite_count_{0};

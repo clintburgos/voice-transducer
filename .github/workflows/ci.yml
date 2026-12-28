@@ -21,32 +21,86 @@ jobs:
           cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cmake -j
           ctest --test-dir build-cmake --output-on-failure
-      - name: Package release tarball
+      - name: Build native SwiftUI app & AudioUnit v2
+        run: |
+          ./packaging/macos/build_app.sh dist/VoiceTransducer.app
+          ./packaging/macos/build_au.sh dist/VoiceTransducer.component
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/VoiceTransducer.component"
+          cp -R dist/VoiceTransducer.component "$HOME/Library/Audio/Plug-Ins/Components/"
+          auval -v aufx VTrd ClBu
+      - name: Package release artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          mkdir -p dist
-          cp voice-transducer LICENSE README.md dist/
-          tar -czf voice-transducer-macos-arm64.tar.gz -C dist .
-      - name: Upload macOS release artifact
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
-        with:
-          name: voice-transducer-macos-arm64
-          path: voice-transducer-macos-arm64.tar.gz
-      - name: Attach tarball to GitHub Release
+          mkdir -p dist-cli
+          cp voice-transducer vt-offline LICENSE README.md dist-cli/
+          tar -czf voice-transducer-macos-arm64.tar.gz -C dist-cli .
+          (cd dist && zip -r -y ../VoiceTransducer-macos-arm64.app.zip VoiceTransducer.app)
+          (cd dist && zip -r -y ../VoiceTransducer-AU-macos-arm64.component.zip VoiceTransducer.component)
+      - name: Attach macOS artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: voice-transducer-macos-arm64.tar.gz
+          files: |
+            voice-transducer-macos-arm64.tar.gz
+            VoiceTransducer-macos-arm64.app.zip
+            VoiceTransducer-AU-macos-arm64.component.zip
 
   linux-portable-dsp:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test portable libdsp (Make)
-        run: make CXX=g++ libdsp.a test-dsp
-      - name: Build and test portable libdsp (CMake)
+      - name: Build and test portable libdsp + vt-offline (Make)
+        run: make CXX=g++ libdsp.a vt-offline c-example test-dsp
+      - name: Build and test portable libdsp + vt-offline (CMake)
         run: |
           cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build build-cmake -j
           ctest --test-dir build-cmake --output-on-failure
+      - name: Package Linux offline tarball
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist-linux
+          cp vt-offline build/libdsp.a LICENSE README.md dist-linux/
+          tar -czf voice-transducer-linux-x86_64.tar.gz -C dist-linux .
+      - name: Attach Linux artifact to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: voice-transducer-linux-x86_64.tar.gz
+
+  linux-asan-ubsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ASan + UBSan pure-DSP tests
+        run: make CXX=g++ asan
+
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build (MSVC)
+        run: |
+          cmake -B build-win -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win --config Release -j
+      - name: Run tests
+        run: ctest --test-dir build-win -C Release --output-on-failure
+      - name: Package Windows release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item build-win/Release/voice-transducer.exe dist-win/
+          Copy-Item build-win/Release/vt-offline.exe dist-win/
+          Copy-Item LICENSE, README.md dist-win/
+          Compress-Archive -Path dist-win/* -DestinationPath voice-transducer-windows-x64.zip -Force
+      - name: Attach Windows artifact to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: voice-transducer-windows-x64.zip

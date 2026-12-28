@@ -1,5 +1,5 @@
 #pragma once
-// Maps named musical and sound-design presets onto EngineConfig parameter values without altering sample rate or routing.
+// Maps named musical and sound-design presets (with descriptions) onto EngineConfig without altering sample rate or routing.
 
 #include "dsp/types.hpp"
 
@@ -11,22 +11,39 @@
 
 namespace vt {
 
-inline const std::vector<const char*>& list_preset_names() {
-    static const std::vector<const char*> kNames = {
-        "default",
-        "bass",
-        "bass-sub",
-        "throat",
-        "scat",
-        "keys",
-        "harmonic",
-        "drone",
-        "whisper",
-        "tight",
-        "industrial",
-        "vocal-coach",
-        "beatbox-only"
+struct PresetInfo {
+    const char* name;
+    const char* description;
+};
+
+inline const std::vector<PresetInfo>& list_preset_infos() {
+    static const std::vector<PresetInfo> kInfos = {
+        {"default",      "Balanced saw-formant vocal synth + 3-piece beatbox kit (75-800 Hz)"},
+        {"bass",         "Sub-bass synth (40-800 Hz) with punchy low kick"},
+        {"bass-sub",     "Deep sub-octave bass (35-800 Hz) allowing simultaneous kick+bass"},
+        {"throat",       "Overtone/throat-bass harmonic voice (32-800 Hz, rough-pitch tolerant, overlap on)"},
+        {"scat",         "Warm tonal-only vocal synth (75-1200 Hz, drums off)"},
+        {"keys",         "Soft warm-keys harmonic voice (75-1100 Hz) + beatbox kit"},
+        {"harmonic",     "Pure harmonic overtone synth (40-1200 Hz, tonal-only, high-Q formants)"},
+        {"drone",        "Warm vocal lead over continuous C3 Sa/Pa tonic drone (tonal-only)"},
+        {"drone-only",   "Continuous Sa/Pa tonic drone bed only (override pitch via --drone-hz)"},
+        {"whisper",      "High-sensitivity breath-bypass whisper-vowel & quiet beatbox preset"},
+        {"tight",        "Short, dry, punchy club drum decays with standard tonal synth"},
+        {"industrial",   "Dark formant-shifted saw synth + long booming metallic drums"},
+        {"vocal-coach",  "Tonal-only full-harmonic vowel feedback synth (75-1400 Hz, 50% dry blend)"},
+        {"beatbox-only", "Percussion-only mode (tonal synth silenced)"}
     };
+    return kInfos;
+}
+
+inline const std::vector<const char*>& list_preset_names() {
+    static const std::vector<const char*> kNames = []() {
+        std::vector<const char*> v;
+        for (const auto& info : list_preset_infos()) {
+            v.push_back(info.name);
+        }
+        return v;
+    }();
     return kNames;
 }
 
@@ -38,13 +55,55 @@ inline std::string normalize_preset_name(const std::string& name) {
     return out;
 }
 
+inline bool parse_voice_name(const std::string& name, SynthVoice& out) {
+    const std::string key = normalize_preset_name(name);
+    if (key == "saw" || key == "sawformant" || key == "saw-formant") {
+        out = SynthVoice::SawFormant;
+        return true;
+    }
+    if (key == "sub" || key == "subbass" || key == "sub-bass" || key == "bass") {
+        out = SynthVoice::SubBass;
+        return true;
+    }
+    if (key == "keys" || key == "warm" || key == "warmkeys" || key == "warm-keys") {
+        out = SynthVoice::WarmKeys;
+        return true;
+    }
+    if (key == "harmonic" || key == "overtone") {
+        out = SynthVoice::Harmonic;
+        return true;
+    }
+    if (key == "drone" || key == "droneonly" || key == "drone-only") {
+        out = SynthVoice::DroneOnly;
+        return true;
+    }
+    return false;
+}
+
+inline const char* voice_name(SynthVoice v) noexcept {
+    switch (v) {
+        case SynthVoice::SawFormant: return "saw";
+        case SynthVoice::SubBass:    return "sub";
+        case SynthVoice::WarmKeys:   return "keys";
+        case SynthVoice::Harmonic:   return "harmonic";
+        case SynthVoice::DroneOnly:  return "drone";
+    }
+    return "saw";
+}
+
 inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
     const std::string key = normalize_preset_name(name);
 
     // Reset preset-owned voicing & threshold fields to baseline while preserving caller SR/routing/gain.
+    cfg.dry_mix = 0.0f;
     cfg.tonal_enter_db = -50.0f;
     cfg.tonal_exit_db = -54.0f;
     cfg.perc_thresh_scale = 1.0f;
+    cfg.kick_thresh_scale = 1.0f;
+    cfg.snare_thresh_scale = 1.0f;
+    cfg.hat_thresh_scale = 1.0f;
+    cfg.perc_cooldown_ms = 35.0f;
+    cfg.voicing_d_prime_exit = 0.30f;
     cfg.tonal_only = false;
     cfg.perc_only = false;
     cfg.allow_overlap = false;
@@ -82,6 +141,9 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
         cfg.sub_level = 1.1f;
         cfg.kick_freq_hz = 40.0f;
         cfg.kick_decay_ms = 200.0f;
+        cfg.kick_thresh_scale = 1.25f;  // Reduce false kicks from lip rolls
+        cfg.perc_cooldown_ms = 55.0f;
+        cfg.voicing_d_prime_exit = 0.42f;
         return true;
     }
     if (key == "throat") {
@@ -90,6 +152,8 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
         cfg.allow_overlap = true;
         cfg.sub_level = 0.55f;
         cfg.resonator_q_scale = 1.6f;
+        cfg.voicing_d_prime_exit = 0.45f;
+        cfg.kick_thresh_scale = 1.35f;
         return true;
     }
     if (key == "scat" || key == "vocal") {
@@ -117,10 +181,18 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
     }
     if (key == "drone") {
         cfg.tonal_only = true;
+        cfg.max_f0_hz = 1100.0f;
         cfg.voice = SynthVoice::WarmKeys;
         cfg.drone_hz = 130.81f;  // C3 default Sa; override via --drone-hz
         cfg.drone_level = 0.22f;
         cfg.resonator_q_scale = 0.9f;
+        return true;
+    }
+    if (key == "drone-only" || key == "tanpura") {
+        cfg.tonal_only = true;
+        cfg.voice = SynthVoice::DroneOnly;
+        cfg.drone_hz = 130.81f;
+        cfg.drone_level = 0.40f;
         return true;
     }
     if (key == "whisper" || key == "breath") {
@@ -153,7 +225,8 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
     if (key == "vocal-coach" || key == "coach") {
         cfg.tonal_only = true;
         cfg.max_f0_hz = 1400.0f;
-        cfg.voice = SynthVoice::WarmKeys;
+        // Full harmonic spectrum so F2 (850-3000 Hz) remains audible below ~450 Hz.
+        cfg.voice = SynthVoice::SawFormant;
         cfg.sub_level = 0.0f;
         cfg.breath_gain = 0.2f;
         cfg.dry_mix = 0.5f;

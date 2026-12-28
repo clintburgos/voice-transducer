@@ -1,0 +1,303 @@
+// Provides a portable zero-OS-dependency CLI (vt-offline) for WAV processing, stem rendering, and uniform-hop feature CSV export.
+
+#include "dsp/presets.hpp"
+#include "dsp/transducer_engine.hpp"
+#include "dsp/wav_io.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+bool parse_double_strict(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const double val = std::strtod(s.c_str(), &end);
+    if (end == nullptr || *end != '\0' || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+}
+
+bool parse_u32_strict(const std::string& s, uint32_t& out) {
+    if (s.empty() || s[0] == '-' || s[0] == '+') return false;
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(s.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0' || val > 0xFFFFFFFFul) return false;
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+void print_usage(std::ostream& os, const char* prog) {
+    os << "Usage: " << prog << " --offline-in <in.wav> [--offline-out <out.wav>] [options]\n\n"
+       << "Portable offline WAV/stem processor and feature extractor (Linux / Windows / macOS)\n\n"
+       << "  --offline-in <in.wav>       Input WAV file (PCM16/PCM24/Float32)\n"
+       << "  --offline-out <out.wav>     Output stereo Float32 WAV mix\n"
+       << "  --offline-stems <prefix>    Write <prefix>_{mix,kick,snare,hat,tonal,dry}.wav\n"
+       << "  --in-ch <1..N>              Select 1-based channel from multichannel WAV (default: downmix)\n"
+       << "  --dump-features <out.csv>   Export uniform-hop tracking CSV\n"
+       << "  --hop-ms <ms>               CSV uniform hop period in ms (default: 5.0)\n"
+       << "  --list-presets              List presets with descriptions and exit\n"
+       << "  --preset <name>             Apply named preset (applied before explicit DSP flags)\n"
+       << "  --voice <name>              saw|sub|keys|harmonic|drone\n"
+       << "  --dry-mix <0..1>            Dry voice blend (default: 0.0)\n"
+       << "  --input-gain <dB>           Input trim [-24..+36] dB\n"
+       << "  --output-trim <dB>          Output trim [-24..+24] dB\n"
+       << "  --gate <dB>                 Input gate [-90..-6] dB\n"
+       << "  --hpf <hz>                  Wind/rumble HPF [5..300] Hz\n"
+       << "  --thresh <dB>               Tonal enter threshold [-80..-10] dBFS\n"
+       << "  --perc-thresh <scale>       Global percussion threshold scale [0.1..4.0]\n"
+       << "  --kick-thresh <scale>       Kick threshold scale [0.25..4.0]\n"
+       << "  --snare-thresh <scale>      Snare threshold scale [0.25..4.0]\n"
+       << "  --hat-thresh <scale>        Hi-hat threshold scale [0.25..4.0]\n"
+       << "  --perc-cooldown <ms>        Percussion retrigger cooldown [15..200] ms\n"
+       << "  --voicing-d-prime <0.2..0.65> CMNDF unvoicing threshold (default: 0.30)\n"
+       << "  --tonal-only / --perc-only / --no-duck / --breath-bypass\n"
+       << "  --min-f0 <hz> / --max-f0 <hz>\n"
+       << "  --formant-shift <st> / --resonator-q <scale> / --breath <0..2> / --sub-level <0..2>\n"
+       << "  --drone-hz <hz> / --drone-level <0..1>\n"
+       << "  --kick-hz / --kick-decay / --snare-hz / --snare-decay / --hat-decay\n"
+       << "  --help, -h                  Show this help\n";
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    std::string in_path;
+    std::string out_path;
+    std::string stems_prefix;
+    std::string csv_path;
+    uint32_t in_ch = 0;
+    float hop_ms = 5.0f;
+    bool list_presets = false;
+    bool help = false;
+    std::string preset_name;
+    vt::EngineConfig cfg{};
+
+    auto fail = [](const std::string& msg) -> int {
+        std::cerr << "Error: " << msg << "\n";
+        return 1;
+    };
+
+    // First pass: apply --preset so explicit DSP flags always override regardless of order.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--preset") {
+            preset_name = argv[i + 1];
+            if (!vt::apply_preset(preset_name, cfg)) {
+                return fail("Unknown preset '" + preset_name + "'. Run --list-presets to inspect.");
+            }
+        }
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto need = [&](const char* flag, std::string& dst) -> bool {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: Missing value for " << flag << "\n";
+                return false;
+            }
+            dst = argv[++i];
+            return true;
+        };
+        auto need_float = [&](const char* flag, double lo, double hi, float& dst) -> bool {
+            std::string v;
+            if (!need(flag, v)) return false;
+            double d = 0.0;
+            if (!parse_double_strict(v, d) || d < lo || d > hi) {
+                std::cerr << "Error: Invalid " << flag << " value '" << v << "'\n";
+                return false;
+            }
+            dst = static_cast<float>(d);
+            return true;
+        };
+
+        if (arg == "--help" || arg == "-h") help = true;
+        else if (arg == "--list-presets") list_presets = true;
+        else if (arg == "--preset") { std::string skip; if (!need("--preset", skip)) return 1; }
+        else if (arg == "--offline-in") { if (!need("--offline-in", in_path)) return 1; }
+        else if (arg == "--offline-out") { if (!need("--offline-out", out_path)) return 1; }
+        else if (arg == "--offline-stems") { if (!need("--offline-stems", stems_prefix)) return 1; }
+        else if (arg == "--dump-features") { if (!need("--dump-features", csv_path)) return 1; }
+        else if (arg == "--in-ch") {
+            std::string v;
+            if (!need("--in-ch", v)) return 1;
+            if (!parse_u32_strict(v, in_ch) || in_ch < 1 || in_ch > 128) return fail("Invalid --in-ch");
+        }
+        else if (arg == "--hop-ms") { if (!need_float("--hop-ms", 0.5, 500.0, hop_ms)) return 1; }
+        else if (arg == "--voice") {
+            std::string v;
+            if (!need("--voice", v)) return 1;
+            if (!vt::parse_voice_name(v, cfg.voice)) return fail("Unknown --voice '" + v + "'");
+        }
+        else if (arg == "--dry-mix") { if (!need_float("--dry-mix", 0.0, 1.0, cfg.dry_mix)) return 1; }
+        else if (arg == "--input-gain") {
+            float db = 0.0f;
+            if (!need_float("--input-gain", -24.0, 36.0, db)) return 1;
+            cfg.input_gain = vt::db_to_lin(db);
+        }
+        else if (arg == "--output-trim") {
+            float db = 0.0f;
+            if (!need_float("--output-trim", -24.0, 24.0, db)) return 1;
+            cfg.output_trim = vt::db_to_lin(db);
+        }
+        else if (arg == "--gate") { if (!need_float("--gate", -90.0, -6.0, cfg.noise_gate_db)) return 1; }
+        else if (arg == "--hpf") { if (!need_float("--hpf", 5.0, 300.0, cfg.wind_hpf_hz)) return 1; }
+        else if (arg == "--thresh") {
+            if (!need_float("--thresh", -80.0, -10.0, cfg.tonal_enter_db)) return 1;
+            cfg.tonal_exit_db = cfg.tonal_enter_db - 4.0f;
+        }
+        else if (arg == "--perc-thresh") { if (!need_float("--perc-thresh", 0.1, 4.0, cfg.perc_thresh_scale)) return 1; }
+        else if (arg == "--kick-thresh") { if (!need_float("--kick-thresh", 0.25, 4.0, cfg.kick_thresh_scale)) return 1; }
+        else if (arg == "--snare-thresh") { if (!need_float("--snare-thresh", 0.25, 4.0, cfg.snare_thresh_scale)) return 1; }
+        else if (arg == "--hat-thresh") { if (!need_float("--hat-thresh", 0.25, 4.0, cfg.hat_thresh_scale)) return 1; }
+        else if (arg == "--perc-cooldown") { if (!need_float("--perc-cooldown", 15.0, 200.0, cfg.perc_cooldown_ms)) return 1; }
+        else if (arg == "--voicing-d-prime") { if (!need_float("--voicing-d-prime", 0.20, 0.65, cfg.voicing_d_prime_exit)) return 1; }
+        else if (arg == "--tonal-only" || arg == "--no-perc") cfg.tonal_only = true;
+        else if (arg == "--perc-only" || arg == "--no-tonal") cfg.perc_only = true;
+        else if (arg == "--no-duck") cfg.allow_overlap = true;
+        else if (arg == "--breath-bypass") cfg.breath_bypass = true;
+        else if (arg == "--min-f0") { if (!need_float("--min-f0", 30.0, 200.0, cfg.min_f0_hz)) return 1; }
+        else if (arg == "--max-f0") { if (!need_float("--max-f0", 200.0, 2000.0, cfg.max_f0_hz)) return 1; }
+        else if (arg == "--formant-shift") {
+            float st = 0.0f;
+            if (!need_float("--formant-shift", -12.0, 12.0, st)) return 1;
+            cfg.formant_shift = std::pow(2.0f, st / 12.0f);
+        }
+        else if (arg == "--resonator-q") { if (!need_float("--resonator-q", 0.25, 4.0, cfg.resonator_q_scale)) return 1; }
+        else if (arg == "--breath") { if (!need_float("--breath", 0.0, 2.0, cfg.breath_gain)) return 1; }
+        else if (arg == "--sub-level") { if (!need_float("--sub-level", 0.0, 2.0, cfg.sub_level)) return 1; }
+        else if (arg == "--drone-hz") { if (!need_float("--drone-hz", 30.0, 1000.0, cfg.drone_hz)) return 1; }
+        else if (arg == "--drone-level") { if (!need_float("--drone-level", 0.0, 1.0, cfg.drone_level)) return 1; }
+        else if (arg == "--kick-hz") { if (!need_float("--kick-hz", 25.0, 120.0, cfg.kick_freq_hz)) return 1; }
+        else if (arg == "--kick-decay") { if (!need_float("--kick-decay", 30.0, 600.0, cfg.kick_decay_ms)) return 1; }
+        else if (arg == "--snare-hz") { if (!need_float("--snare-hz", 100.0, 400.0, cfg.snare_freq_hz)) return 1; }
+        else if (arg == "--snare-decay") { if (!need_float("--snare-decay", 20.0, 400.0, cfg.snare_decay_ms)) return 1; }
+        else if (arg == "--hat-decay") { if (!need_float("--hat-decay", 10.0, 200.0, cfg.hat_decay_ms)) return 1; }
+        else return fail("Unknown argument: " + arg);
+    }
+
+    if (help) {
+        print_usage(std::cout, argv[0]);
+        return 0;
+    }
+    if (list_presets) {
+        for (const auto& info : vt::list_preset_infos()) {
+            std::cout << std::left << std::setw(14) << info.name << " - " << info.description << "\n";
+        }
+        return 0;
+    }
+    if (in_path.empty() || (out_path.empty() && stems_prefix.empty() && csv_path.empty())) {
+        return fail("Specify --offline-in and at least one of --offline-out, --offline-stems, or --dump-features.");
+    }
+    if (cfg.min_f0_hz >= cfg.max_f0_hz) {
+        return fail("--min-f0 must be strictly less than --max-f0");
+    }
+    if (cfg.tonal_only && cfg.perc_only) {
+        return fail("--tonal-only and --perc-only cannot both be enabled");
+    }
+
+    vt::WavData in_wav;
+    std::string err;
+    if (!vt::read_wav_channel(in_path, in_ch, in_wav, err)) {
+        return fail(err);
+    }
+
+    cfg.sample_rate = static_cast<float>(in_wav.sample_rate);
+    vt::TransducerEngine engine;
+    engine.configure(cfg);
+
+    const size_t n = in_wav.mono_samples.size();
+    std::vector<vt::StereoSample> mix_frames;
+    std::vector<vt::StereoSample> kick_frames, snare_frames, hat_frames, tonal_frames, dry_frames;
+    if (!out_path.empty() || !stems_prefix.empty()) mix_frames.resize(n);
+    if (!stems_prefix.empty()) {
+        kick_frames.resize(n);
+        snare_frames.resize(n);
+        hat_frames.resize(n);
+        tonal_frames.resize(n);
+        dry_frames.resize(n);
+    }
+
+    std::ofstream csv;
+    if (!csv_path.empty()) {
+        csv.open(csv_path);
+        if (!csv.is_open()) return fail("Unable to open CSV for writing: " + csv_path);
+        csv << "sample,time_s,drum,perc_vel,suppress_tonal,voiced,new_onset,f0_hz,env,accent,noisiness,f1_hz,f2_hz\n";
+    }
+
+    const size_t hop = std::max<size_t>(1, static_cast<size_t>(std::lround(in_wav.sample_rate * (hop_ms * 0.001f))));
+    uint64_t kicks = 0, snares = 0, hats = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        vt::StemOutputs st{};
+        const vt::StereoSample mix = engine.process_sample_stems(in_wav.mono_samples[i], st);
+        if (!mix_frames.empty()) mix_frames[i] = mix;
+        if (!stems_prefix.empty()) {
+            kick_frames[i] = st.kick;
+            snare_frames[i] = st.snare;
+            hat_frames[i] = st.hat;
+            tonal_frames[i] = st.tonal;
+            dry_frames[i] = st.dry;
+        }
+        const auto& pf = engine.last_percussion();
+        if (pf.triggered) {
+            if (pf.drum == vt::DrumClass::Kick) ++kicks;
+            else if (pf.drum == vt::DrumClass::Snare) ++snares;
+            else if (pf.drum == vt::DrumClass::HiHat) ++hats;
+        }
+        if (csv.is_open() && (i % hop == 0 || pf.triggered || engine.last_tonal().new_onset)) {
+            const auto& tf = engine.last_tonal();
+            csv << i << ","
+                << std::fixed << std::setprecision(5) << (static_cast<double>(i) / in_wav.sample_rate) << ","
+                << static_cast<int>(pf.triggered ? pf.drum : vt::DrumClass::None) << ","
+                << std::setprecision(3) << (pf.triggered ? pf.velocity : 0.0f) << ","
+                << (pf.suppress_tonal ? 1 : 0) << ","
+                << (tf.voiced ? 1 : 0) << ","
+                << (tf.new_onset ? 1 : 0) << ","
+                << std::setprecision(2) << tf.f0_hz << ","
+                << std::setprecision(4) << tf.env << ","
+                << std::setprecision(3) << tf.accent << ","
+                << tf.noisiness << ","
+                << std::setprecision(1) << tf.f1_hz << ","
+                << tf.f2_hz << "\n";
+        }
+    }
+
+    if (!out_path.empty()) {
+        if (!vt::write_wav_stereo_f32(out_path, in_wav.sample_rate, mix_frames.data(), n, err)) {
+            return fail(err);
+        }
+    }
+    if (!stems_prefix.empty()) {
+        const struct { const char* suffix; const std::vector<vt::StereoSample>& buf; } stems[6] = {
+            {"_mix.wav", mix_frames},
+            {"_kick.wav", kick_frames},
+            {"_snare.wav", snare_frames},
+            {"_hat.wav", hat_frames},
+            {"_tonal.wav", tonal_frames},
+            {"_dry.wav", dry_frames},
+        };
+        for (const auto& s : stems) {
+            if (!vt::write_wav_stereo_f32(stems_prefix + s.suffix, in_wav.sample_rate, s.buf.data(), n, err)) {
+                return fail(err);
+            }
+        }
+    }
+
+    const auto& sm = engine.safety_metrics();
+    std::cout << std::fixed << std::setprecision(4)
+              << "Offline complete: " << n << " frames @ " << in_wav.sample_rate << " Hz"
+              << (in_ch > 0 ? (" (ch " + std::to_string(in_ch) + ")") : "")
+              << " | peak=" << sm.peak_abs
+              << " gr=" << std::setprecision(2) << sm.max_gr_db << "dB"
+              << " non_finite=" << sm.non_finite_count
+              << " triggers(K/S/H)=" << kicks << "/" << snares << "/" << hats << "\n";
+    return 0;
+}

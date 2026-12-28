@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -22,14 +23,63 @@ void test_presets_and_range_extensions() {
     vt::EngineConfig dummy{};
     VT_CHECK(!vt::apply_preset("nonexistent-preset", dummy));
 
-    // Switching from whisper back to default must not leak threshold overrides.
+    // Switching from whisper or vocal-coach back to default must not leak overrides.
     vt::EngineConfig sw{};
     VT_CHECK(vt::apply_preset("whisper", sw));
     VT_CHECK(sw.tonal_enter_db == -62.0f && sw.perc_thresh_scale == 0.65f);
+    VT_CHECK(vt::apply_preset("vocal-coach", sw));
+    VT_CHECK(sw.dry_mix == 0.5f && sw.voice == vt::SynthVoice::SawFormant);
     VT_CHECK(vt::apply_preset("default", sw));
-    VT_CHECK_MSG(sw.tonal_enter_db == -50.0f && sw.tonal_exit_db == -54.0f && sw.perc_thresh_scale == 1.0f,
-                 "Preset switch leaked whisper thresholds (enter=%.1f exit=%.1f perc=%.2f)",
-                 sw.tonal_enter_db, sw.tonal_exit_db, sw.perc_thresh_scale);
+    VT_CHECK_MSG(sw.dry_mix == 0.0f && sw.tonal_enter_db == -50.0f && sw.tonal_exit_db == -54.0f && sw.perc_thresh_scale == 1.0f,
+                 "Preset switch leaked overrides (dry=%.2f enter=%.1f exit=%.1f perc=%.2f)",
+                 sw.dry_mix, sw.tonal_enter_db, sw.tonal_exit_db, sw.perc_thresh_scale);
+
+    // Live set_f0_range() switch (75 -> 35 Hz) must track 45 Hz without reconfiguring/resetting.
+    {
+        vt::EngineConfig cfg{};
+        cfg.sample_rate = fs;
+        cfg.tonal_only = true;
+        vt::TransducerEngine eng;
+        eng.configure(cfg);
+        eng.set_f0_range(35.0f, 800.0f);
+        const size_t n = static_cast<size_t>(0.35f * fs);
+        bool locked = false;
+        float last_f0 = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const float env = 0.45f * std::min(1.0f, static_cast<float>(i) / 480.0f);
+            (void)eng.process_sample(env * std::sin(vt::kTwoPi * 45.0f * static_cast<float>(i) / fs));
+            if (i > n / 2 && eng.last_tonal().voiced) {
+                locked = true;
+                last_f0 = eng.last_tonal().f0_hz;
+            }
+        }
+        VT_CHECK_MSG(locked && std::abs(last_f0 - 45.0f) < 3.0f,
+                     "Live set_f0_range(35,800) failed to track 45 Hz (voiced=%d, f0=%.2f)",
+                     locked ? 1 : 0, last_f0);
+    }
+
+    // Verify perc_level scales stereo MIX output and bypass tracks non-finite inputs.
+    {
+        vt::EngineConfig cfg{};
+        cfg.sample_rate = fs;
+        cfg.perc_level = 0.0f;
+        vt::TransducerEngine eng;
+        eng.configure(cfg);
+        std::vector<float> kick_buf(static_cast<size_t>(0.25f * fs), 0.0f);
+        vt_test::add_kick_burst(kick_buf, 480, fs, 0.75f);
+        float max_mix = 0.0f;
+        for (float x : kick_buf) {
+            const auto s = eng.process_sample(x);
+            max_mix = std::max(max_mix, std::max(std::abs(s.l), std::abs(s.r)));
+        }
+        VT_CHECK_MSG(max_mix < 1e-4f, "perc_level=0 leaked kick into stereo mix: %.5f", max_mix);
+
+        cfg.bypass = true;
+        eng.configure(cfg);
+        (void)eng.process_sample(std::numeric_limits<float>::quiet_NaN());
+        VT_CHECK_MSG(eng.safety_metrics().non_finite_count >= 1,
+                     "non_finite_count did not increment on NaN while fully bypassed");
+    }
 
     // 2. Low-register bass tracking (45 Hz throat bass / basso profundo with min_f0_hz = 35 Hz).
     {
@@ -278,12 +328,22 @@ void test_wav_io_and_c_api() {
                      bad_loaded.mono_samples.size());
     }
 
-    // 2. extern "C" ABI full lifecycle.
+    // 2. extern "C" ABI v2 full lifecycle, runtime setters, stems & preset metadata.
+    VT_CHECK(vt_api_version() == VT_API_VERSION);
+    VT_CHECK(vt_version() != nullptr);
+    VT_CHECK(vt_preset_count() >= 14);
+    VT_CHECK(vt_preset_name(0) != nullptr && vt_preset_description(0) != nullptr);
+
     vt_config_t ccfg{};
     vt_default_config(&ccfg);
+    VT_CHECK(ccfg.struct_size == sizeof(vt_config_t));
     VT_CHECK(ccfg.sample_rate == 48000.0f);
     VT_CHECK(vt_apply_preset("bass-sub", &ccfg) == 1);
     VT_CHECK(ccfg.min_f0_hz == 35.0f);
+    VT_CHECK(vt_apply_preset("drone-only", &ccfg) == 1);
+    VT_CHECK(ccfg.voice_id == static_cast<int>(vt::SynthVoice::DroneOnly));
+    VT_CHECK(vt_apply_preset("vocal-coach", &ccfg) == 1);
+    VT_CHECK(ccfg.voice_id == static_cast<int>(vt::SynthVoice::SawFormant));
     VT_CHECK(vt_apply_preset("no-such-preset", &ccfg) == 0);
 
     vt_engine_t* eng = vt_create(&ccfg);
@@ -294,6 +354,36 @@ void test_wav_io_and_c_api() {
         in[i] = 0.4f * std::sin(vt::kTwoPi * 110.0f * static_cast<float>(i) / 48000.0f);
     }
     vt_process_block(eng, in.data(), out.data(), in.size());
+    vt_stems_t st{};
+    vt_process_sample_stems(eng, 0.1f, &st);
+    vt_set_bypass_mode(eng, 1);
+    vt_set_bypass(eng, 1);
+    // Run 8192 samples (170 ms) so both the 4 ms crossfade and SafetyMixer DC blocker tail settle.
+    for (int i = 0; i < 8192; ++i) {
+        float l = 0.0f, r = 0.0f;
+        vt_process_sample(eng, 0.5f * std::sin(vt::kTwoPi * 220.0f * static_cast<float>(i) / 48000.0f), &l, &r);
+        if (i == 8191) {
+            VT_CHECK_MSG(std::abs(l) < 1e-3f && std::abs(r) < 1e-3f,
+                         "MuteWet bypass did not silence output: l=%.5f r=%.5f", l, r);
+        }
+    }
+    vt_set_bypass_mode(eng, 0);
+    vt_set_input_gain(eng, 2.0f);
+    for (int i = 0; i < 512; ++i) {
+        float l = 0.0f, r = 0.0f;
+        vt_process_sample(eng, 0.2f * std::sin(vt::kTwoPi * 220.0f * static_cast<float>(i) / 48000.0f), &l, &r);
+        (void)l; (void)r;
+    }
+    // With Dry bypass and input_gain=2.0, verify sine passes gained (x_clean = 0.4):
+    float peak_dry_gained = 0.0f;
+    for (int i = 0; i < 512; ++i) {
+        float l = 0.0f, r = 0.0f;
+        vt_process_sample(eng, 0.2f * std::sin(vt::kTwoPi * 220.0f * static_cast<float>(i) / 48000.0f), &l, &r);
+        peak_dry_gained = std::max(peak_dry_gained, std::abs(l));
+    }
+    VT_CHECK_MSG(peak_dry_gained > 0.30f,
+                 "Dry bypass did not pass post-gain x_clean signal (peak=%.4f)", peak_dry_gained);
+
     vt_features_t feat{};
     vt_safety_metrics_t safety{};
     vt_get_last_features(eng, &feat);

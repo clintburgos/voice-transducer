@@ -17,6 +17,7 @@ struct WavData {
 };
 
 bool read_wav_mono(const std::string& path, WavData& out, std::string& err_msg);
+bool read_wav_channel(const std::string& path, uint32_t channel_1based, WavData& out, std::string& err_msg);
 bool write_wav_stereo_f32(const std::string& path,
                           uint32_t sample_rate,
                           const StereoSample* frames,

@@ -23,6 +23,7 @@ struct AudioDeviceInfo {
     uint32_t transport_type = 0;
     bool is_bluetooth = false;
     bool is_built_in_speakers = false;
+    bool is_built_in_mic = false;
 };
 
 struct DeviceResolveResult {
@@ -36,7 +37,8 @@ std::vector<AudioDeviceInfo> enumerate_devices();
 DeviceResolveResult resolve_device_checked(const std::vector<AudioDeviceInfo>& devices,
                                            const std::string& query,
                                            bool require_input,
-                                           bool require_output);
+                                           bool require_output,
+                                           bool exact_only = false);
 
 std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>& devices,
                                               const std::string& query,

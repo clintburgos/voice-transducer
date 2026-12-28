@@ -58,7 +58,7 @@ void write_wav_header_f32_stereo(FILE* f, uint32_t sample_rate, uint32_t data_by
 
 }  // namespace
 
-bool read_wav_mono(const std::string& path, WavData& out, std::string& err_msg) {
+bool read_wav_channel(const std::string& path, uint32_t channel_1based, WavData& out, std::string& err_msg) {
     out = WavData{};
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
@@ -156,6 +156,12 @@ bool read_wav_mono(const std::string& path, WavData& out, std::string& err_msg) 
         return false;
     }
 
+    if (channel_1based > channels) {
+        err_msg = "Requested --in-ch " + std::to_string(channel_1based) +
+                  " exceeds WAV channel count (" + std::to_string(channels) + ")";
+        return false;
+    }
+
     const size_t bytes_per_sample = bits_per_sample / 8;
     const size_t frame_bytes = bytes_per_sample * channels;
     const size_t frame_count = raw_data.size() / frame_bytes;
@@ -163,36 +169,47 @@ bool read_wav_mono(const std::string& path, WavData& out, std::string& err_msg) 
     out.channels = channels;
     out.mono_samples.resize(frame_count);
 
-    const float inv_ch = 1.0f / static_cast<float>(channels);
-    for (size_t i = 0; i < frame_count; ++i) {
-        float sum = 0.0f;
-        const uint8_t* frame_ptr = raw_data.data() + i * frame_bytes;
-        for (uint16_t c = 0; c < channels; ++c) {
-            const uint8_t* s_ptr = frame_ptr + c * bytes_per_sample;
-            float s = 0.0f;
-            if (is_pcm16) {
-                const int16_t v = static_cast<int16_t>(read_u16_le(s_ptr));
-                s = static_cast<float>(v) * (1.0f / 32768.0f);
-            } else if (is_pcm24) {
-                int32_t v = static_cast<int32_t>(s_ptr[0]) |
-                            (static_cast<int32_t>(s_ptr[1]) << 8) |
-                            (static_cast<int32_t>(s_ptr[2]) << 16);
-                if (v & 0x00800000) {
-                    v |= static_cast<int32_t>(0xFF000000u);
-                }
-                s = static_cast<float>(v) * (1.0f / 8388608.0f);
-            } else {
-                std::memcpy(&s, s_ptr, sizeof(float));
-                if (!std::isfinite(s)) {
-                    s = 0.0f;
-                }
-            }
-            sum += s;
+    auto decode_sample = [&](const uint8_t* s_ptr) -> float {
+        if (is_pcm16) {
+            const int16_t v = static_cast<int16_t>(read_u16_le(s_ptr));
+            return static_cast<float>(v) * (1.0f / 32768.0f);
         }
-        out.mono_samples[i] = sum * inv_ch;
+        if (is_pcm24) {
+            int32_t v = static_cast<int32_t>(s_ptr[0]) |
+                        (static_cast<int32_t>(s_ptr[1]) << 8) |
+                        (static_cast<int32_t>(s_ptr[2]) << 16);
+            if (v & 0x00800000) {
+                v |= static_cast<int32_t>(0xFF000000u);
+            }
+            return static_cast<float>(v) * (1.0f / 8388608.0f);
+        }
+        float s = 0.0f;
+        std::memcpy(&s, s_ptr, sizeof(float));
+        return std::isfinite(s) ? s : 0.0f;
+    };
+
+    if (channel_1based >= 1) {
+        const size_t ch_off = static_cast<size_t>(channel_1based - 1) * bytes_per_sample;
+        for (size_t i = 0; i < frame_count; ++i) {
+            out.mono_samples[i] = decode_sample(raw_data.data() + i * frame_bytes + ch_off);
+        }
+    } else {
+        const float inv_ch = 1.0f / static_cast<float>(channels);
+        for (size_t i = 0; i < frame_count; ++i) {
+            float sum = 0.0f;
+            const uint8_t* frame_ptr = raw_data.data() + i * frame_bytes;
+            for (uint16_t c = 0; c < channels; ++c) {
+                sum += decode_sample(frame_ptr + c * bytes_per_sample);
+            }
+            out.mono_samples[i] = sum * inv_ch;
+        }
     }
 
     return true;
+}
+
+bool read_wav_mono(const std::string& path, WavData& out, std::string& err_msg) {
+    return read_wav_channel(path, 0, out, err_msg);
 }
 
 bool write_wav_stereo_f32(const std::string& path,

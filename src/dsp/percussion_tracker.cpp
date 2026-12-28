@@ -63,10 +63,16 @@ PercussionTracker::PercussionTracker() noexcept {
 
 void PercussionTracker::configure(float sample_rate,
                                   float wind_hpf_hz,
-                                  float thresh_scale) noexcept {
+                                  float thresh_scale,
+                                  float kick_thresh_scale,
+                                  float snare_thresh_scale,
+                                  float hat_thresh_scale,
+                                  float cooldown_ms) noexcept {
     sample_rate_ = clampf(sample_rate, kMinSampleRate, kMaxSampleRate);
     wind_hpf_hz_ = std::isfinite(wind_hpf_hz) ? clampf(wind_hpf_hz, 5.0f, 300.0f) : 5.0f;
     set_thresh_scale(thresh_scale);
+    set_band_thresh_scales(kick_thresh_scale, snare_thresh_scale, hat_thresh_scale);
+    set_cooldown_ms(cooldown_ms);
 
     // Causal 1st-order DC/wind HPF via bilinear transform.
     const float k = std::tan(kPi * wind_hpf_hz_ / sample_rate_);
@@ -89,7 +95,7 @@ void PercussionTracker::configure(float sample_rate,
     peak_decay_ = std::exp(-1.0f / std::max(1.0f, 0.003f * sample_rate_));
     suppress_decay_ = std::exp(-1.0f / std::max(1.0f, 0.085f * sample_rate_));
 
-    cooldown_total_samples_ = std::max(1, static_cast<int>(std::lround(0.035f * sample_rate_)));
+    cooldown_total_samples_ = std::max(1, static_cast<int>(std::lround((cooldown_ms_ * 0.001f) * sample_rate_)));
     burst_window_samples_ = std::max(1, static_cast<int>(std::lround(0.0020f * sample_rate_)));
     disc_window_samples_ = std::max(burst_window_samples_ + 1, static_cast<int>(std::lround(0.0065f * sample_rate_)));
     min_suppress_samples_ = std::max(1, static_cast<int>(std::lround(0.024f * sample_rate_)));
@@ -100,6 +106,17 @@ void PercussionTracker::configure(float sample_rate,
 
 void PercussionTracker::set_thresh_scale(float thresh_scale) noexcept {
     thresh_scale_ = std::isfinite(thresh_scale) ? clampf(thresh_scale, 0.1f, 4.0f) : 1.0f;
+}
+
+void PercussionTracker::set_band_thresh_scales(float kick_scale, float snare_scale, float hat_scale) noexcept {
+    kick_thresh_scale_ = std::isfinite(kick_scale) ? clampf(kick_scale, 0.25f, 4.0f) : 1.0f;
+    snare_thresh_scale_ = std::isfinite(snare_scale) ? clampf(snare_scale, 0.25f, 4.0f) : 1.0f;
+    hat_thresh_scale_ = std::isfinite(hat_scale) ? clampf(hat_scale, 0.25f, 4.0f) : 1.0f;
+}
+
+void PercussionTracker::set_cooldown_ms(float cooldown_ms) noexcept {
+    cooldown_ms_ = std::isfinite(cooldown_ms) ? clampf(cooldown_ms, 15.0f, 200.0f) : 35.0f;
+    cooldown_total_samples_ = std::max(1, static_cast<int>(std::lround((cooldown_ms_ * 0.001f) * sample_rate_)));
 }
 
 void PercussionTracker::reset() noexcept {
@@ -278,11 +295,14 @@ PercussionFeatures PercussionTracker::process_sample(float x) noexcept {
 
     PercussionFeatures out{};
     const float s = thresh_scale_;
+    const float s_low = s * kick_thresh_scale_;
+    const float s_snare = s * snare_thresh_scale_;
+    const float s_hat = s * hat_thresh_scale_;
     const bool bb_rising = (fast_rms > std::max(0.004f * s, 2.6f * slow_rms)) && (fast_rms > 1.35f * mid_rms);
-    const bool low_rising = (low_rms > std::max(0.004f * s, 2.6f * low_slow_rms)) && (low_rms > 1.35f * low_mid_rms);
+    const bool low_rising = (low_rms > std::max(0.004f * s_low, 2.6f * low_slow_rms)) && (low_rms > 1.35f * low_mid_rms);
     const bool mh_texture = (zcr_hz > 1000.0f) || (high_ratio > 0.08f);
-    const bool mh_rising = mh_texture && (mh_rms > std::max(0.012f * s, 2.8f * mh_slow_rms)) && (mh_rms > 1.35f * mh_mid_rms);
-    const bool high_rising = mh_texture && (high_rms > std::max(0.012f * s, 2.8f * high_slow_rms)) && (high_rms > 1.35f * high_mid_rms);
+    const bool mh_rising = mh_texture && (mh_rms > std::max(0.012f * s_snare, 2.8f * mh_slow_rms)) && (mh_rms > 1.35f * mh_mid_rms);
+    const bool high_rising = mh_texture && (high_rms > std::max(0.012f * s_hat, 2.8f * high_slow_rms)) && (high_rms > 1.35f * high_mid_rms);
     const bool rising = bb_rising || low_rising || mh_rising || high_rising;
 
     const float cur_jump_ratio = std::max({
@@ -340,10 +360,16 @@ PercussionFeatures PercussionTracker::process_sample(float x) noexcept {
 
                 // A Snare must exhibit broadband/high-frequency burst or sharp impulsive crest,
                 // never a low-ZCR harmonic vowel (e.g. 220 Hz with F1 in Mid band).
+                const float band_ref = (drum == DrumClass::Kick) ? (0.004f * s_low)
+                                     : (drum == DrumClass::HiHat) ? (0.012f * s_hat)
+                                     : (0.004f * s_snare);
+                const bool band_energy_ok = (fast_rms >= band_ref) ||
+                                            (drum == DrumClass::Kick && low_rms >= band_ref) ||
+                                            (drum == DrumClass::HiHat && high_rms >= band_ref);
                 const bool snare_valid = (drum != DrumClass::Snare) ||
                                          (zcr_hz > 800.0f || max_zcr_2ms_ > 800.0f ||
                                           high_ratio > 0.04f || max_crest_2ms_ > 2.2f);
-                if (snare_valid) {
+                if (snare_valid && band_energy_ok) {
                     out.triggered = true;
                     out.drum = drum;
                     const float peak_ref = std::max(fast_rms, std::max(pk_early_, pk_late_) * 0.70710678f);

@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include/voice_transducer
+
+Name: voice-transducer
+Description: Zero-dependency causal Live Voice & Beatbox Musical Transducer DSP library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -ldsp @VT_PC_STDLIB@ -lm
+Cflags: -I${includedir}

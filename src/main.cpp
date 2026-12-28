@@ -1,4 +1,4 @@
-// Parses routing/DSP/MIDI/offline flags, manages profiles, hot-plug recovery, live meter/hotkeys, and reports real-time telemetry.
+// Parses routing/DSP/MIDI/offline flags, manages profiles, hot-plug recovery, calibration, live meter/hotkeys, and telemetry.
 
 #include "audio/auhal_engine.hpp"
 #include "audio/device_registry.hpp"
@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -46,19 +47,13 @@ struct TerminalRawGuard {
     bool active = false;
     termios orig{};
     void enable() {
-        if (!isatty(STDIN_FILENO)) {
-            return;
-        }
-        if (tcgetattr(STDIN_FILENO, &orig) != 0) {
-            return;
-        }
+        if (!isatty(STDIN_FILENO)) return;
+        if (tcgetattr(STDIN_FILENO, &orig) != 0) return;
         termios raw = orig;
         raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 0;
-        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
-            active = true;
-        }
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) active = true;
     }
     void restore() {
         if (active) {
@@ -75,31 +70,47 @@ void print_usage(std::ostream& os, const char* prog) {
        << "Discovery & Setup:\n"
        << "  --list-devices              List CoreAudio devices and exit\n"
        << "  --json                      Format --list-devices output as JSON\n"
-       << "  --list-presets              List available synth/kit presets and exit\n"
+       << "  --list-presets              List presets with descriptions and exit\n"
        << "  --list-midi                 List CoreMIDI input/output ports and exit\n"
        << "  --check-setup               Check BlackHole, headphone safety, Bluetooth, and rates\n"
+       << "  --calibrate <sec>           Measure ambient room noise and print recommended gate/hpf/thresh\n"
        << "  --help, -h                  Show this help message and exit\n\n"
        << "Audio Routing & Clock:\n"
        << "  --in <id|substr>            Input microphone device (default: system default input)\n"
        << "  --out <id|substr>           Primary monitoring output (default: system default output)\n"
        << "  --aux-out <id|substr>       Optional secondary output (e.g. \"BlackHole 16ch\")\n"
+       << "  --no-primary-out            Aux output only (alias: --aux-only; avoids DAW comb filtering)\n"
+       << "  --exact                     Require exact device name match (no substring fallback)\n"
        << "  --in-ch <1..N>              Capture only 1-based input channel (default: mono average)\n"
-       << "  --stems                     Aux outputs mix(1-2), kick(3-4), snare(5-6), hat(7-8), tonal(9-10), dry(11-12)\n"
+       << "  --out-ch <1..N>             Start primary stereo output at 1-based channel pair (default: 1)\n"
+       << "  --stems                     Aux outputs mix/kick/snare/hat/tonal/dry on 12 channels\n"
+       << "  --stem-start-ch <1..N>      Starting channel for 12-ch stems (default: 1)\n"
        << "  --buffer <frames>           Requested AUHAL buffer frames [32..512] (default: 64)\n"
-       << "  --sr <hz|auto>              Sample rate [44100|48000|88200|96000|176400|192000|auto] (default: 48000)\n"
+       << "  --sr <hz|auto>              Sample rate [44100|48000|88200|96000|176400|192000|auto]\n"
        << "  --follow-clock              Keep existing CoreAudio device sample rates unchanged\n"
+       << "  --safe-bt-mic               Use built-in mic instead of Bluetooth HFP headset mic\n"
        << "  --require-headphones        Refuse built-in speakers output (alias: --no-speakers)\n"
+       << "  --wait-for-device           Wait and retry on startup until configured devices appear\n"
        << "  --fail-fast                 Exit non-zero (2) immediately on USB unplug or SR reset\n"
        << "  --no-reconnect              Do not attempt automatic device reconnect on disconnect\n\n"
        << "DSP, Calibration & Presets:\n"
-       << "  --preset <name>             Apply named preset (see --list-presets)\n"
+       << "  --preset <name>             Apply named preset (applied before explicit DSP flags)\n"
+       << "  --voice <name>              Tonal oscillator: saw|sub|keys|harmonic|drone\n"
        << "  --dry-mix <0..1>            Dry voice monitor blend [0.0..1.0] (default: 0.0)\n"
        << "  --input-gain <dB>           Input preamp trim [-24..+36] dB (default: 0)\n"
+       << "  --output-trim <dB>          Output trim before soft limiter [-24..+24] dB (default: 0)\n"
+       << "  --perc-level <0..2>         Percussion synth bus level (default: 1.0)\n"
+       << "  --tonal-level <0..2>        Tonal synth bus level (default: 1.0)\n"
        << "  --gate <dB>                 Stage-bleed input gate [-90..-6] dB (default: off)\n"
        << "  --hpf <hz>                  Wind/rumble high-pass filter [5..300] Hz (default: 5)\n"
        << "  --thresh <dB>               Tonal enter threshold [-80..-10] dBFS (default: -50)\n"
-       << "  --perc-thresh <scale>       Percussion threshold scale [0.1..4.0] (<1 more sensitive)\n"
-       << "  --tonal-only, --no-perc     Disable percussion triggers & tonal suppression\n"
+       << "  --perc-thresh <scale>       Global percussion threshold scale [0.1..4.0]\n"
+       << "  --kick-thresh <scale>       Kick threshold scale [0.25..4.0]\n"
+       << "  --snare-thresh <scale>      Snare threshold scale [0.25..4.0]\n"
+       << "  --hat-thresh <scale>        Hi-hat threshold scale [0.25..4.0]\n"
+       << "  --perc-cooldown <ms>        Percussion retrigger cooldown [15..200] ms (default: 35)\n"
+       << "  --voicing-d-prime <0.2..0.65> CMNDF unvoicing threshold (default: 0.30; higher=rough bass)\n"
+       << "  --tonal-only, --no-perc     Disable percussion triggers & suppression\n"
        << "  --perc-only, --no-tonal     Disable tonal synth (beatbox drums only)\n"
        << "  --no-duck                   Allow bass/tonal and drums to overlap without ducking\n"
        << "  --breath-bypass             Keep breath+formant resonators active while unvoiced\n"
@@ -111,56 +122,49 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --sub-level <0..2>          Sub-octave sine level (default: 0.25)\n"
        << "  --drone-hz <hz>             Optional Sa tonic drone frequency (e.g. 130.81)\n"
        << "  --drone-level <0..1>        Tonic Sa/Pa drone level (default: 0.0)\n"
-       << "  --kick-hz <hz>              Kick base pitch [25..120] Hz (default: 48)\n"
-       << "  --kick-decay <ms>           Kick decay tau [30..600] ms (default: 140)\n"
-       << "  --snare-hz <hz>             Snare body pitch [100..400] Hz (default: 185)\n"
-       << "  --snare-decay <ms>          Snare noise decay tau [20..400] ms (default: 75)\n"
-       << "  --hat-decay <ms>            Hi-hat base decay tau [10..200] ms (default: 38)\n\n"
+       << "  --kick-hz / --kick-decay / --snare-hz / --snare-decay / --hat-decay\n"
+       << "  --start-bypassed            Begin in bypassed state\n"
+       << "  --bypass-mode <dry|mute>    dry=pass post-gain/gate dry, mute=silence wet output\n\n"
        << "MIDI, Control & Telemetry:\n"
        << "  --midi-out <virtual|substr> Emit drum notes + tonal pitch/CC via CoreMIDI\n"
-       << "  --midi-in <all|substr>      Accept MIDI CC control (footswitch bypass/dry/sub)\n"
-       << "  --midi-ch <1..16>           MIDI channel for note/CC output (default: 1)\n"
-       << "  --midi-kick <0..127>        Kick MIDI note (default: 36)\n"
-       << "  --midi-snare <0..127>       Snare MIDI note (default: 38)\n"
-       << "  --midi-hat <0..127>         Hi-hat MIDI note (default: 42)\n"
-       << "  --bypass-cc <0..127>        CC toggling bypass/mute (default: 64 sustain pedal)\n"
-       << "  --dry-cc <0..127>           CC controlling dry-mix (default: 1 mod wheel)\n"
-       << "  --perc-mute-cc <0..127>     CC toggling percussion mute (default: 65)\n"
-       << "  --sub-cc <0..127>           CC controlling sub-octave level (default: 74)\n"
+       << "  --midi-in <all|substr>      Accept MIDI CC & Program Change preset switching\n"
+       << "  --midi-ch <1..16>           Default MIDI channel for drum & tonal output (default: 1)\n"
+       << "  --midi-drum-ch <1..16>      Dedicated drum MIDI channel (overrides --midi-ch)\n"
+       << "  --midi-tonal-ch <1..16>     Dedicated tonal MIDI channel (overrides --midi-ch)\n"
+       << "  --midi-retrigger-st <0.5..12> Retrigger tonal MIDI note interval (default: 2.0; 1.0=chromatic)\n"
+       << "  --midi-kick / --midi-snare / --midi-hat <0..127>\n"
+       << "  --bypass-cc <0..127>        CC controlling bypass (default: 64)\n"
+       << "  --bypass-cc-mode <toggle|hold> Edge-toggle (default) or level-hold sustain pedal\n"
+       << "  --dry-cc / --perc-mute-cc / --tonal-mute-cc / --sub-cc / --drone-hz-cc <0..127>\n"
+       << "  --kick-hz-cc / --kick-decay-cc / --snare-hz-cc / --snare-decay-cc / --hat-decay-cc\n"
+       << "  --perc-thresh-cc / --formant-shift-cc / --resonator-q-cc / --voice-cc <0..127>\n"
        << "  --meter                     Show opt-in 10 Hz single-line VU/pitch/trigger meter\n"
-       << "  --hotkeys                   Enable live keys: m=bypass p=perc t=tonal [/]=dry -=/+=gain q=quit\n"
-       << "  --ready-chime               Play brief C5 chime when audio engine starts\n"
-       << "  --profile <name>            Load saved profile from ~/.config/voice-transducer/<name>.cfg\n"
+       << "  --hotkeys                   Live keys (m/Space=bypass p=perc t=tonal b=breath v=voice ,/.=preset ?=status q=quit)\n"
+       << "  --ready-chime               Play brief C5 chime on initial audio engine start\n"
+       << "  --profile <name>            Load ~/.config/voice-transducer/<name>.cfg\n"
        << "  --save-profile <name>       Save current options as ~/.config/voice-transducer/<name>.cfg\n\n"
        << "Offline & Recording:\n"
        << "  --offline-in <in.wav>       Process WAV file offline without CoreAudio\n"
        << "  --offline-out <out.wav>     Write processed 32-bit float stereo WAV\n"
-       << "  --dump-features <out.csv>   Export per-hop tracking features CSV in offline mode\n"
+       << "  --offline-stems <prefix>    Write <prefix>_{mix,kick,snare,hat,tonal,dry}.wav\n"
+       << "  --dump-features <out.csv>   Export uniform-hop tracking features CSV in offline mode\n"
        << "  --record <out.wav>          Record live stereo output to WAV via lock-free ring\n";
 }
 
 bool parse_uint32_strict(const std::string& s, uint32_t& out) {
-    if (s.empty() || s[0] == '-' || s[0] == '+') {
-        return false;
-    }
+    if (s.empty() || s[0] == '-' || s[0] == '+') return false;
     char* end = nullptr;
     const unsigned long val = std::strtoul(s.c_str(), &end, 10);
-    if (end == nullptr || *end != '\0' || val > 0xFFFFFFFFul) {
-        return false;
-    }
+    if (end == nullptr || *end != '\0' || val > 0xFFFFFFFFul) return false;
     out = static_cast<uint32_t>(val);
     return true;
 }
 
 bool parse_double_strict(const std::string& s, double& out) {
-    if (s.empty()) {
-        return false;
-    }
+    if (s.empty()) return false;
     char* end = nullptr;
     const double val = std::strtod(s.c_str(), &end);
-    if (end == nullptr || *end != '\0' || !std::isfinite(val)) {
-        return false;
-    }
+    if (end == nullptr || *end != '\0' || !std::isfinite(val)) return false;
     out = val;
     return true;
 }
@@ -168,19 +172,14 @@ bool parse_double_strict(const std::string& s, double& out) {
 bool is_supported_sample_rate(double sr) {
     static constexpr double kRates[] = {44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0};
     for (double r : kRates) {
-        if (std::abs(sr - r) <= 0.5) {
-            return true;
-        }
+        if (std::abs(sr - r) <= 0.5) return true;
     }
     return false;
 }
 
 bool is_valid_profile_name(const std::string& name) {
-    if (name.empty() || name.find('/') != std::string::npos ||
-        name.find('\\') != std::string::npos || name.find("..") != std::string::npos) {
-        return false;
-    }
-    return true;
+    return !name.empty() && name.find('/') == std::string::npos &&
+           name.find('\\') == std::string::npos && name.find("..") == std::string::npos;
 }
 
 std::string profile_path(const std::string& name) {
@@ -191,13 +190,27 @@ std::string profile_path(const std::string& name) {
 
 void ensure_profile_dir() {
     const char* home = std::getenv("HOME");
-    if (home == nullptr) {
-        return;
-    }
+    if (home == nullptr) return;
     std::string d1 = std::string(home) + "/.config";
     std::string d2 = d1 + "/voice-transducer";
     mkdir(d1.c_str(), 0755);
     mkdir(d2.c_str(), 0755);
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool looks_like_webcam_or_virtual(const std::string& name) {
+    const std::string lo = to_lower(name);
+    return lo.find("iphone") != std::string::npos ||
+           lo.find("webcam") != std::string::npos ||
+           lo.find("camera") != std::string::npos ||
+           lo.find("hdmi") != std::string::npos ||
+           lo.find("display") != std::string::npos ||
+           lo.find("blackhole") != std::string::npos ||
+           lo.find("virtual") != std::string::npos;
 }
 
 struct CliOptions {
@@ -207,16 +220,23 @@ struct CliOptions {
     bool list_midi = false;
     bool check_setup = false;
     bool help = false;
+    float calibrate_sec = 0.0f;
 
     std::string in_query;
     std::string out_query;
     std::optional<std::string> aux_out_query;
+    bool no_primary_out = false;
+    bool exact_device = false;
     uint32_t in_ch = 0;
+    uint32_t out_ch = 1;
+    uint32_t stem_start_ch = 1;
     bool stems = false;
     uint32_t buffer_frames = 64;
     double sample_rate = 48000.0;
     bool follow_clock = false;
+    bool safe_bt_mic = false;
     bool require_headphones = false;
+    bool wait_for_device = false;
     bool fail_fast = false;
     bool no_reconnect = false;
 
@@ -226,18 +246,34 @@ struct CliOptions {
     float dry_mix = 0.0f;
     bool dry_mix_explicit = false;
     float input_gain_db = 0.0f;
+    float output_trim_db = 0.0f;
     vt::EngineConfig dsp{};
 
     std::optional<std::string> midi_out_target;
     std::optional<std::string> midi_in_target;
     uint32_t midi_ch = 1;
+    uint32_t midi_drum_ch = 0;
+    uint32_t midi_tonal_ch = 0;
+    float midi_retrigger_st = 2.0f;
     uint32_t midi_kick = 36;
     uint32_t midi_snare = 38;
     uint32_t midi_hat = 42;
     uint32_t bypass_cc = 64;
+    bool bypass_cc_toggle = true;
     uint32_t dry_cc = 1;
     uint32_t perc_mute_cc = 65;
+    uint32_t tonal_mute_cc = 66;
     uint32_t sub_cc = 74;
+    uint32_t drone_hz_cc = 200;
+    uint32_t kick_hz_cc = 200;
+    uint32_t kick_decay_cc = 200;
+    uint32_t snare_hz_cc = 200;
+    uint32_t snare_decay_cc = 200;
+    uint32_t hat_decay_cc = 200;
+    uint32_t perc_thresh_cc = 200;
+    uint32_t formant_shift_cc = 200;
+    uint32_t resonator_q_cc = 200;
+    uint32_t voice_cc = 200;
 
     bool meter = false;
     bool hotkeys = false;
@@ -245,6 +281,7 @@ struct CliOptions {
 
     std::string offline_in;
     std::string offline_out;
+    std::string offline_stems;
     std::string dump_features;
     std::string record_wav;
 };
@@ -262,30 +299,41 @@ bool load_profile(const std::string& name, CliOptions& opts, std::string& err) {
     }
     std::string line;
     while (std::getline(ifs, line)) {
-        if (line.empty() || line[0] == '#') {
-            continue;
-        }
+        if (line.empty() || line[0] == '#') continue;
         const size_t eq = line.find('=');
-        if (eq == std::string::npos) {
-            continue;
-        }
+        if (eq == std::string::npos) continue;
         const std::string k = line.substr(0, eq);
         const std::string v = line.substr(eq + 1);
         double d = 0.0;
         uint32_t u = 0;
+        vt::SynthVoice sv{};
         if (k == "in") opts.in_query = v;
         else if (k == "out") opts.out_query = v;
         else if (k == "aux_out" && !v.empty()) opts.aux_out_query = v;
+        else if (k == "no_primary_out") opts.no_primary_out = (v == "1");
+        else if (k == "exact") opts.exact_device = (v == "1");
         else if (k == "in_ch" && parse_uint32_strict(v, u)) opts.in_ch = u;
+        else if (k == "out_ch" && parse_uint32_strict(v, u) && u >= 1) opts.out_ch = u;
+        else if (k == "stem_start_ch" && parse_uint32_strict(v, u) && u >= 1) opts.stem_start_ch = u;
         else if (k == "buffer" && parse_uint32_strict(v, u)) opts.buffer_frames = u;
         else if (k == "sr" && parse_double_strict(v, d)) opts.sample_rate = d;
         else if (k == "follow_clock") opts.follow_clock = (v == "1");
+        else if (k == "safe_bt_mic") opts.safe_bt_mic = (v == "1");
         else if (k == "stems") opts.stems = (v == "1");
         else if (k == "preset") { opts.preset_name = v; vt::apply_preset(v, opts.dsp); }
+        else if (k == "voice" && vt::parse_voice_name(v, sv)) opts.dsp.voice = sv;
         else if (k == "dry_mix" && parse_double_strict(v, d)) { opts.dry_mix = static_cast<float>(d); opts.dry_mix_explicit = true; }
         else if (k == "input_gain_db" && parse_double_strict(v, d)) { opts.input_gain_db = static_cast<float>(d); opts.dsp.input_gain = vt::db_to_lin(opts.input_gain_db); }
+        else if (k == "output_trim_db" && parse_double_strict(v, d)) { opts.output_trim_db = static_cast<float>(d); opts.dsp.output_trim = vt::db_to_lin(opts.output_trim_db); }
+        else if (k == "perc_level" && parse_double_strict(v, d)) opts.dsp.perc_level = static_cast<float>(d);
+        else if (k == "tonal_level" && parse_double_strict(v, d)) opts.dsp.tonal_level = static_cast<float>(d);
         else if (k == "thresh_db" && parse_double_strict(v, d)) { opts.dsp.tonal_enter_db = static_cast<float>(d); opts.dsp.tonal_exit_db = static_cast<float>(d - 4.0); }
         else if (k == "perc_thresh" && parse_double_strict(v, d)) opts.dsp.perc_thresh_scale = static_cast<float>(d);
+        else if (k == "kick_thresh" && parse_double_strict(v, d)) opts.dsp.kick_thresh_scale = static_cast<float>(d);
+        else if (k == "snare_thresh" && parse_double_strict(v, d)) opts.dsp.snare_thresh_scale = static_cast<float>(d);
+        else if (k == "hat_thresh" && parse_double_strict(v, d)) opts.dsp.hat_thresh_scale = static_cast<float>(d);
+        else if (k == "perc_cooldown" && parse_double_strict(v, d)) opts.dsp.perc_cooldown_ms = static_cast<float>(d);
+        else if (k == "voicing_d_prime" && parse_double_strict(v, d)) opts.dsp.voicing_d_prime_exit = static_cast<float>(d);
         else if (k == "gate_db" && parse_double_strict(v, d)) opts.dsp.noise_gate_db = static_cast<float>(d);
         else if (k == "hpf_hz" && parse_double_strict(v, d)) opts.dsp.wind_hpf_hz = static_cast<float>(d);
         else if (k == "tonal_only") opts.dsp.tonal_only = (v == "1");
@@ -305,17 +353,34 @@ bool load_profile(const std::string& name, CliOptions& opts, std::string& err) {
         else if (k == "snare_hz" && parse_double_strict(v, d)) opts.dsp.snare_freq_hz = static_cast<float>(d);
         else if (k == "snare_decay" && parse_double_strict(v, d)) opts.dsp.snare_decay_ms = static_cast<float>(d);
         else if (k == "hat_decay" && parse_double_strict(v, d)) opts.dsp.hat_decay_ms = static_cast<float>(d);
+        else if (k == "bypass_mode") opts.dsp.bypass_mode = (v == "mute") ? vt::BypassMode::MuteWet : vt::BypassMode::Dry;
         else if (k == "midi_out" && !v.empty()) opts.midi_out_target = v;
         else if (k == "midi_in" && !v.empty()) opts.midi_in_target = v;
         else if (k == "midi_ch" && parse_uint32_strict(v, u) && u >= 1 && u <= 16) opts.midi_ch = u;
+        else if (k == "midi_drum_ch" && parse_uint32_strict(v, u) && u >= 1 && u <= 16) opts.midi_drum_ch = u;
+        else if (k == "midi_tonal_ch" && parse_uint32_strict(v, u) && u >= 1 && u <= 16) opts.midi_tonal_ch = u;
+        else if (k == "midi_retrigger_st" && parse_double_strict(v, d)) opts.midi_retrigger_st = static_cast<float>(d);
         else if (k == "midi_kick" && parse_uint32_strict(v, u) && u <= 127) opts.midi_kick = u;
         else if (k == "midi_snare" && parse_uint32_strict(v, u) && u <= 127) opts.midi_snare = u;
         else if (k == "midi_hat" && parse_uint32_strict(v, u) && u <= 127) opts.midi_hat = u;
         else if (k == "bypass_cc" && parse_uint32_strict(v, u) && u <= 127) opts.bypass_cc = u;
+        else if (k == "bypass_cc_mode") opts.bypass_cc_toggle = (v != "hold");
         else if (k == "dry_cc" && parse_uint32_strict(v, u) && u <= 127) opts.dry_cc = u;
         else if (k == "perc_mute_cc" && parse_uint32_strict(v, u) && u <= 127) opts.perc_mute_cc = u;
+        else if (k == "tonal_mute_cc" && parse_uint32_strict(v, u) && u <= 127) opts.tonal_mute_cc = u;
         else if (k == "sub_cc" && parse_uint32_strict(v, u) && u <= 127) opts.sub_cc = u;
+        else if (k == "drone_hz_cc" && parse_uint32_strict(v, u) && u <= 127) opts.drone_hz_cc = u;
+        else if (k == "kick_hz_cc" && parse_uint32_strict(v, u) && u <= 127) opts.kick_hz_cc = u;
+        else if (k == "kick_decay_cc" && parse_uint32_strict(v, u) && u <= 127) opts.kick_decay_cc = u;
+        else if (k == "snare_hz_cc" && parse_uint32_strict(v, u) && u <= 127) opts.snare_hz_cc = u;
+        else if (k == "snare_decay_cc" && parse_uint32_strict(v, u) && u <= 127) opts.snare_decay_cc = u;
+        else if (k == "hat_decay_cc" && parse_uint32_strict(v, u) && u <= 127) opts.hat_decay_cc = u;
+        else if (k == "perc_thresh_cc" && parse_uint32_strict(v, u) && u <= 127) opts.perc_thresh_cc = u;
+        else if (k == "formant_shift_cc" && parse_uint32_strict(v, u) && u <= 127) opts.formant_shift_cc = u;
+        else if (k == "resonator_q_cc" && parse_uint32_strict(v, u) && u <= 127) opts.resonator_q_cc = u;
+        else if (k == "voice_cc" && parse_uint32_strict(v, u) && u <= 127) opts.voice_cc = u;
         else if (k == "require_headphones") opts.require_headphones = (v == "1");
+        else if (k == "wait_for_device") opts.wait_for_device = (v == "1");
         else if (k == "fail_fast") opts.fail_fast = (v == "1");
         else if (k == "no_reconnect") opts.no_reconnect = (v == "1");
         else if (k == "meter") opts.meter = (v == "1");
@@ -340,16 +405,30 @@ bool save_profile(const std::string& name, const CliOptions& opts, std::string& 
     ofs << "in=" << opts.in_query << "\n"
         << "out=" << opts.out_query << "\n"
         << "aux_out=" << opts.aux_out_query.value_or("") << "\n"
+        << "no_primary_out=" << (opts.no_primary_out ? 1 : 0) << "\n"
+        << "exact=" << (opts.exact_device ? 1 : 0) << "\n"
         << "in_ch=" << opts.in_ch << "\n"
+        << "out_ch=" << opts.out_ch << "\n"
+        << "stem_start_ch=" << opts.stem_start_ch << "\n"
         << "buffer=" << opts.buffer_frames << "\n"
         << "sr=" << opts.sample_rate << "\n"
         << "follow_clock=" << (opts.follow_clock ? 1 : 0) << "\n"
+        << "safe_bt_mic=" << (opts.safe_bt_mic ? 1 : 0) << "\n"
         << "stems=" << (opts.stems ? 1 : 0) << "\n"
         << "preset=" << opts.preset_name << "\n"
+        << "voice=" << vt::voice_name(opts.dsp.voice) << "\n"
         << "dry_mix=" << opts.dry_mix << "\n"
         << "input_gain_db=" << opts.input_gain_db << "\n"
+        << "output_trim_db=" << opts.output_trim_db << "\n"
+        << "perc_level=" << opts.dsp.perc_level << "\n"
+        << "tonal_level=" << opts.dsp.tonal_level << "\n"
         << "thresh_db=" << opts.dsp.tonal_enter_db << "\n"
         << "perc_thresh=" << opts.dsp.perc_thresh_scale << "\n"
+        << "kick_thresh=" << opts.dsp.kick_thresh_scale << "\n"
+        << "snare_thresh=" << opts.dsp.snare_thresh_scale << "\n"
+        << "hat_thresh=" << opts.dsp.hat_thresh_scale << "\n"
+        << "perc_cooldown=" << opts.dsp.perc_cooldown_ms << "\n"
+        << "voicing_d_prime=" << opts.dsp.voicing_d_prime_exit << "\n"
         << "gate_db=" << opts.dsp.noise_gate_db << "\n"
         << "hpf_hz=" << opts.dsp.wind_hpf_hz << "\n"
         << "tonal_only=" << (opts.dsp.tonal_only ? 1 : 0) << "\n"
@@ -369,17 +448,34 @@ bool save_profile(const std::string& name, const CliOptions& opts, std::string& 
         << "snare_hz=" << opts.dsp.snare_freq_hz << "\n"
         << "snare_decay=" << opts.dsp.snare_decay_ms << "\n"
         << "hat_decay=" << opts.dsp.hat_decay_ms << "\n"
+        << "bypass_mode=" << (opts.dsp.bypass_mode == vt::BypassMode::MuteWet ? "mute" : "dry") << "\n"
         << "midi_out=" << opts.midi_out_target.value_or("") << "\n"
         << "midi_in=" << opts.midi_in_target.value_or("") << "\n"
         << "midi_ch=" << opts.midi_ch << "\n"
+        << "midi_drum_ch=" << (opts.midi_drum_ch ? opts.midi_drum_ch : opts.midi_ch) << "\n"
+        << "midi_tonal_ch=" << (opts.midi_tonal_ch ? opts.midi_tonal_ch : opts.midi_ch) << "\n"
+        << "midi_retrigger_st=" << opts.midi_retrigger_st << "\n"
         << "midi_kick=" << opts.midi_kick << "\n"
         << "midi_snare=" << opts.midi_snare << "\n"
         << "midi_hat=" << opts.midi_hat << "\n"
         << "bypass_cc=" << opts.bypass_cc << "\n"
+        << "bypass_cc_mode=" << (opts.bypass_cc_toggle ? "toggle" : "hold") << "\n"
         << "dry_cc=" << opts.dry_cc << "\n"
         << "perc_mute_cc=" << opts.perc_mute_cc << "\n"
+        << "tonal_mute_cc=" << opts.tonal_mute_cc << "\n"
         << "sub_cc=" << opts.sub_cc << "\n"
+        << "drone_hz_cc=" << opts.drone_hz_cc << "\n"
+        << "kick_hz_cc=" << opts.kick_hz_cc << "\n"
+        << "kick_decay_cc=" << opts.kick_decay_cc << "\n"
+        << "snare_hz_cc=" << opts.snare_hz_cc << "\n"
+        << "snare_decay_cc=" << opts.snare_decay_cc << "\n"
+        << "hat_decay_cc=" << opts.hat_decay_cc << "\n"
+        << "perc_thresh_cc=" << opts.perc_thresh_cc << "\n"
+        << "formant_shift_cc=" << opts.formant_shift_cc << "\n"
+        << "resonator_q_cc=" << opts.resonator_q_cc << "\n"
+        << "voice_cc=" << opts.voice_cc << "\n"
         << "require_headphones=" << (opts.require_headphones ? 1 : 0) << "\n"
+        << "wait_for_device=" << (opts.wait_for_device ? 1 : 0) << "\n"
         << "fail_fast=" << (opts.fail_fast ? 1 : 0) << "\n"
         << "no_reconnect=" << (opts.no_reconnect ? 1 : 0) << "\n"
         << "meter=" << (opts.meter ? 1 : 0) << "\n"
@@ -389,24 +485,34 @@ bool save_profile(const std::string& name, const CliOptions& opts, std::string& 
 }
 
 bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
-    // Load --profile first so explicit CLI flags override profile values.
+    // Pass 1: load --profile first.
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--profile") {
             opts.profile_name = argv[i + 1];
-            if (!load_profile(opts.profile_name, opts, err)) {
-                return false;
-            }
+            if (!load_profile(opts.profile_name, opts, err)) return false;
             break;
         }
     }
+    // Pass 2: apply --preset BEFORE explicit DSP flags so flag order never clobbers overrides.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--preset") {
+            const std::string val = argv[i + 1];
+            if (!vt::apply_preset(val, opts.dsp)) {
+                err = "Unknown preset '" + val + "'. Run --list-presets to inspect available presets.";
+                return false;
+            }
+            opts.preset_name = val;
+            if (val == "vocal-coach" || val == "coach") {
+                opts.dry_mix = opts.dsp.dry_mix;
+            }
+        }
+    }
 
+    // Pass 3: parse all remaining flags (explicit flags always win).
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto need_value = [&](const char* flag, std::string& dst) -> bool {
-            if (i + 1 >= argc) {
-                err = std::string("Missing value for ") + flag;
-                return false;
-            }
+            if (i + 1 >= argc) { err = std::string("Missing value for ") + flag; return false; }
             dst = argv[++i];
             return true;
         };
@@ -443,12 +549,17 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--list-midi") opts.list_midi = true;
         else if (arg == "--check-setup") opts.check_setup = true;
         else if (arg == "--help" || arg == "-h") opts.help = true;
-        else if (arg == "--profile") { std::string skip; if (!need_value("--profile", skip)) return false; }
+        else if (arg == "--calibrate") { if (!parse_ranged_double("--calibrate", 0.5, 15.0, opts.calibrate_sec)) return false; }
+        else if (arg == "--profile" || arg == "--preset") { std::string skip; if (!need_value(arg.c_str(), skip)) return false; }
         else if (arg == "--save-profile") { if (!need_value("--save-profile", opts.save_profile_name)) return false; }
         else if (arg == "--in") { if (!need_value("--in", opts.in_query)) return false; }
         else if (arg == "--out") { if (!need_value("--out", opts.out_query)) return false; }
         else if (arg == "--aux-out") { std::string v; if (!need_value("--aux-out", v)) return false; opts.aux_out_query = v; }
+        else if (arg == "--no-primary-out" || arg == "--aux-only") opts.no_primary_out = true;
+        else if (arg == "--exact") opts.exact_device = true;
         else if (arg == "--in-ch" || arg == "--in-channel") { if (!parse_ranged_u32("--in-ch", 1, 128, opts.in_ch)) return false; }
+        else if (arg == "--out-ch") { if (!parse_ranged_u32("--out-ch", 1, 127, opts.out_ch)) return false; }
+        else if (arg == "--stem-start-ch") { if (!parse_ranged_u32("--stem-start-ch", 1, 128, opts.stem_start_ch)) return false; }
         else if (arg == "--stems") opts.stems = true;
         else if (arg == "--buffer") { if (!parse_ranged_u32("--buffer", 32, 512, opts.buffer_frames)) return false; }
         else if (arg == "--sr") {
@@ -466,19 +577,17 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
             }
         }
         else if (arg == "--follow-clock") opts.follow_clock = true;
+        else if (arg == "--safe-bt-mic") opts.safe_bt_mic = true;
         else if (arg == "--require-headphones" || arg == "--no-speakers") opts.require_headphones = true;
+        else if (arg == "--wait-for-device") opts.wait_for_device = true;
         else if (arg == "--fail-fast") opts.fail_fast = true;
         else if (arg == "--no-reconnect") opts.no_reconnect = true;
-        else if (arg == "--preset") {
-            std::string val;
-            if (!need_value("--preset", val)) return false;
-            if (!vt::apply_preset(val, opts.dsp)) {
-                err = "Unknown preset '" + val + "'. Run --list-presets to inspect available presets.";
+        else if (arg == "--voice") {
+            std::string v;
+            if (!need_value("--voice", v)) return false;
+            if (!vt::parse_voice_name(v, opts.dsp.voice)) {
+                err = "Unknown --voice '" + v + "': expected saw, sub, keys, harmonic, or drone";
                 return false;
-            }
-            opts.preset_name = val;
-            if ((val == "vocal-coach" || val == "coach") && !opts.dry_mix_explicit) {
-                opts.dry_mix = opts.dsp.dry_mix;
             }
         }
         else if (arg == "--dry-mix") {
@@ -489,6 +598,12 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
             if (!parse_ranged_double("--input-gain", -24.0, 36.0, opts.input_gain_db)) return false;
             opts.dsp.input_gain = vt::db_to_lin(opts.input_gain_db);
         }
+        else if (arg == "--output-trim") {
+            if (!parse_ranged_double("--output-trim", -24.0, 24.0, opts.output_trim_db)) return false;
+            opts.dsp.output_trim = vt::db_to_lin(opts.output_trim_db);
+        }
+        else if (arg == "--perc-level") { if (!parse_ranged_double("--perc-level", 0.0, 2.0, opts.dsp.perc_level)) return false; }
+        else if (arg == "--tonal-level") { if (!parse_ranged_double("--tonal-level", 0.0, 2.0, opts.dsp.tonal_level)) return false; }
         else if (arg == "--gate") { if (!parse_ranged_double("--gate", -90.0, -6.0, opts.dsp.noise_gate_db)) return false; }
         else if (arg == "--hpf") { if (!parse_ranged_double("--hpf", 5.0, 300.0, opts.dsp.wind_hpf_hz)) return false; }
         else if (arg == "--thresh" || arg == "--threshold") {
@@ -496,10 +611,23 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
             opts.dsp.tonal_exit_db = opts.dsp.tonal_enter_db - 4.0f;
         }
         else if (arg == "--perc-thresh") { if (!parse_ranged_double("--perc-thresh", 0.1, 4.0, opts.dsp.perc_thresh_scale)) return false; }
+        else if (arg == "--kick-thresh") { if (!parse_ranged_double("--kick-thresh", 0.25, 4.0, opts.dsp.kick_thresh_scale)) return false; }
+        else if (arg == "--snare-thresh") { if (!parse_ranged_double("--snare-thresh", 0.25, 4.0, opts.dsp.snare_thresh_scale)) return false; }
+        else if (arg == "--hat-thresh") { if (!parse_ranged_double("--hat-thresh", 0.25, 4.0, opts.dsp.hat_thresh_scale)) return false; }
+        else if (arg == "--perc-cooldown") { if (!parse_ranged_double("--perc-cooldown", 15.0, 200.0, opts.dsp.perc_cooldown_ms)) return false; }
+        else if (arg == "--voicing-d-prime") { if (!parse_ranged_double("--voicing-d-prime", 0.20, 0.65, opts.dsp.voicing_d_prime_exit)) return false; }
         else if (arg == "--tonal-only" || arg == "--no-perc" || arg == "--no-percussion") opts.dsp.tonal_only = true;
         else if (arg == "--perc-only" || arg == "--no-tonal") opts.dsp.perc_only = true;
         else if (arg == "--no-duck") opts.dsp.allow_overlap = true;
         else if (arg == "--breath-bypass") opts.dsp.breath_bypass = true;
+        else if (arg == "--start-bypassed") opts.dsp.bypass = true;
+        else if (arg == "--bypass-mode") {
+            std::string v;
+            if (!need_value("--bypass-mode", v)) return false;
+            if (v == "dry") opts.dsp.bypass_mode = vt::BypassMode::Dry;
+            else if (v == "mute") opts.dsp.bypass_mode = vt::BypassMode::MuteWet;
+            else { err = "Invalid --bypass-mode '" + v + "': expected dry or mute"; return false; }
+        }
         else if (arg == "--min-f0") { if (!parse_ranged_double("--min-f0", 30.0, 200.0, opts.dsp.min_f0_hz)) return false; }
         else if (arg == "--max-f0") { if (!parse_ranged_double("--max-f0", 200.0, 2000.0, opts.dsp.max_f0_hz)) return false; }
         else if (arg == "--formant-shift") {
@@ -520,24 +648,43 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--midi-out") { std::string v; if (!need_value("--midi-out", v)) return false; opts.midi_out_target = v; }
         else if (arg == "--midi-in") { std::string v; if (!need_value("--midi-in", v)) return false; opts.midi_in_target = v; }
         else if (arg == "--midi-ch") { if (!parse_ranged_u32("--midi-ch", 1, 16, opts.midi_ch)) return false; }
+        else if (arg == "--midi-drum-ch") { if (!parse_ranged_u32("--midi-drum-ch", 1, 16, opts.midi_drum_ch)) return false; }
+        else if (arg == "--midi-tonal-ch") { if (!parse_ranged_u32("--midi-tonal-ch", 1, 16, opts.midi_tonal_ch)) return false; }
+        else if (arg == "--midi-retrigger-st") { if (!parse_ranged_double("--midi-retrigger-st", 0.5, 12.0, opts.midi_retrigger_st)) return false; }
         else if (arg == "--midi-kick") { if (!parse_ranged_u32("--midi-kick", 0, 127, opts.midi_kick)) return false; }
         else if (arg == "--midi-snare") { if (!parse_ranged_u32("--midi-snare", 0, 127, opts.midi_snare)) return false; }
         else if (arg == "--midi-hat") { if (!parse_ranged_u32("--midi-hat", 0, 127, opts.midi_hat)) return false; }
         else if (arg == "--bypass-cc") { if (!parse_ranged_u32("--bypass-cc", 0, 127, opts.bypass_cc)) return false; }
+        else if (arg == "--bypass-cc-mode") {
+            std::string v;
+            if (!need_value("--bypass-cc-mode", v)) return false;
+            if (v == "toggle") opts.bypass_cc_toggle = true;
+            else if (v == "hold") opts.bypass_cc_toggle = false;
+            else { err = "Invalid --bypass-cc-mode '" + v + "': expected toggle or hold"; return false; }
+        }
         else if (arg == "--dry-cc") { if (!parse_ranged_u32("--dry-cc", 0, 127, opts.dry_cc)) return false; }
         else if (arg == "--perc-mute-cc") { if (!parse_ranged_u32("--perc-mute-cc", 0, 127, opts.perc_mute_cc)) return false; }
+        else if (arg == "--tonal-mute-cc") { if (!parse_ranged_u32("--tonal-mute-cc", 0, 127, opts.tonal_mute_cc)) return false; }
         else if (arg == "--sub-cc") { if (!parse_ranged_u32("--sub-cc", 0, 127, opts.sub_cc)) return false; }
+        else if (arg == "--drone-hz-cc") { if (!parse_ranged_u32("--drone-hz-cc", 0, 127, opts.drone_hz_cc)) return false; }
+        else if (arg == "--kick-hz-cc") { if (!parse_ranged_u32("--kick-hz-cc", 0, 127, opts.kick_hz_cc)) return false; }
+        else if (arg == "--kick-decay-cc") { if (!parse_ranged_u32("--kick-decay-cc", 0, 127, opts.kick_decay_cc)) return false; }
+        else if (arg == "--snare-hz-cc") { if (!parse_ranged_u32("--snare-hz-cc", 0, 127, opts.snare_hz_cc)) return false; }
+        else if (arg == "--snare-decay-cc") { if (!parse_ranged_u32("--snare-decay-cc", 0, 127, opts.snare_decay_cc)) return false; }
+        else if (arg == "--hat-decay-cc") { if (!parse_ranged_u32("--hat-decay-cc", 0, 127, opts.hat_decay_cc)) return false; }
+        else if (arg == "--perc-thresh-cc") { if (!parse_ranged_u32("--perc-thresh-cc", 0, 127, opts.perc_thresh_cc)) return false; }
+        else if (arg == "--formant-shift-cc") { if (!parse_ranged_u32("--formant-shift-cc", 0, 127, opts.formant_shift_cc)) return false; }
+        else if (arg == "--resonator-q-cc") { if (!parse_ranged_u32("--resonator-q-cc", 0, 127, opts.resonator_q_cc)) return false; }
+        else if (arg == "--voice-cc") { if (!parse_ranged_u32("--voice-cc", 0, 127, opts.voice_cc)) return false; }
         else if (arg == "--meter") opts.meter = true;
         else if (arg == "--hotkeys") opts.hotkeys = true;
         else if (arg == "--ready-chime") opts.ready_chime = true;
         else if (arg == "--offline-in") { if (!need_value("--offline-in", opts.offline_in)) return false; }
         else if (arg == "--offline-out") { if (!need_value("--offline-out", opts.offline_out)) return false; }
+        else if (arg == "--offline-stems") { if (!need_value("--offline-stems", opts.offline_stems)) return false; }
         else if (arg == "--dump-features") { if (!need_value("--dump-features", opts.dump_features)) return false; }
         else if (arg == "--record") { if (!need_value("--record", opts.record_wav)) return false; }
-        else {
-            err = "Unknown argument: " + arg;
-            return false;
-        }
+        else { err = "Unknown argument: " + arg; return false; }
     }
     if (opts.dsp.min_f0_hz >= opts.dsp.max_f0_hz) {
         err = "Invalid pitch range: --min-f0 must be strictly less than --max-f0";
@@ -547,13 +694,15 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         err = "Conflicting flags: --tonal-only and --perc-only cannot both be enabled";
         return false;
     }
+    if (opts.no_primary_out && !opts.aux_out_query.has_value()) {
+        err = "Cannot use --no-primary-out without --aux-out";
+        return false;
+    }
     return true;
 }
 
 std::string format_note_cents(float f0_hz) {
-    if (f0_hz < 20.0f) {
-        return "--";
-    }
+    if (f0_hz < 20.0f) return "--";
     static constexpr const char* kNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     const float midi = 69.0f + 12.0f * std::log2(f0_hz / 440.0f);
     const int nearest = static_cast<int>(std::lround(midi));
@@ -566,14 +715,14 @@ std::string format_note_cents(float f0_hz) {
 }
 
 int run_offline(const CliOptions& opts) {
-    if (opts.offline_in.empty() || opts.offline_out.empty()) {
-        std::cerr << "Error: --offline-in and --offline-out must both be specified.\n";
+    if (opts.offline_in.empty() || (opts.offline_out.empty() && opts.offline_stems.empty() && opts.dump_features.empty())) {
+        std::cerr << "Error: --offline-in requires --offline-out, --offline-stems, or --dump-features.\n";
         return 1;
     }
 
     vt::WavData in_wav;
     std::string err;
-    if (!vt::read_wav_mono(opts.offline_in, in_wav, err)) {
+    if (!vt::read_wav_channel(opts.offline_in, opts.in_ch, in_wav, err)) {
         std::cerr << "Error: " << err << "\n";
         return 1;
     }
@@ -586,7 +735,16 @@ int run_offline(const CliOptions& opts) {
     engine.configure(cfg);
 
     const size_t n = in_wav.mono_samples.size();
-    std::vector<vt::StereoSample> out_frames(n);
+    std::vector<vt::StereoSample> mix_frames(n);
+    std::vector<vt::StereoSample> kick_frames, snare_frames, hat_frames, tonal_frames, dry_frames;
+    if (!opts.offline_stems.empty()) {
+        kick_frames.resize(n);
+        snare_frames.resize(n);
+        hat_frames.resize(n);
+        tonal_frames.resize(n);
+        dry_frames.resize(n);
+    }
+
     std::ofstream csv;
     if (!opts.dump_features.empty()) {
         csv.open(opts.dump_features);
@@ -594,43 +752,67 @@ int run_offline(const CliOptions& opts) {
             std::cerr << "Error: Unable to open feature CSV for writing: " << opts.dump_features << "\n";
             return 1;
         }
-        csv << "sample,time_s,drum,perc_vel,voiced,f0_hz,env,noisiness,f1_hz,f2_hz\n";
+        csv << "sample,time_s,drum,perc_vel,suppress_tonal,voiced,new_onset,f0_hz,env,accent,noisiness,f1_hz,f2_hz\n";
     }
 
     const size_t hop = std::max<size_t>(1, in_wav.sample_rate / 200);
     uint64_t kicks = 0, snares = 0, hats = 0;
     for (size_t i = 0; i < n; ++i) {
-        out_frames[i] = engine.process_sample(in_wav.mono_samples[i]);
+        vt::StemOutputs st{};
+        mix_frames[i] = engine.process_sample_stems(in_wav.mono_samples[i], st);
+        if (!opts.offline_stems.empty()) {
+            kick_frames[i] = st.kick;
+            snare_frames[i] = st.snare;
+            hat_frames[i] = st.hat;
+            tonal_frames[i] = st.tonal;
+            dry_frames[i] = st.dry;
+        }
         const auto& pf = engine.last_percussion();
         if (pf.triggered) {
             if (pf.drum == vt::DrumClass::Kick) ++kicks;
             else if (pf.drum == vt::DrumClass::Snare) ++snares;
             else if (pf.drum == vt::DrumClass::HiHat) ++hats;
         }
-        if (csv.is_open() && (pf.triggered || (i % hop == 0))) {
+        if (csv.is_open() && (i % hop == 0 || pf.triggered || engine.last_tonal().new_onset)) {
             const auto& tf = engine.last_tonal();
             csv << i << ","
                 << std::fixed << std::setprecision(5) << (static_cast<double>(i) / in_wav.sample_rate) << ","
                 << static_cast<int>(pf.triggered ? pf.drum : vt::DrumClass::None) << ","
                 << std::setprecision(3) << (pf.triggered ? pf.velocity : 0.0f) << ","
+                << (pf.suppress_tonal ? 1 : 0) << ","
                 << (tf.voiced ? 1 : 0) << ","
+                << (tf.new_onset ? 1 : 0) << ","
                 << std::setprecision(2) << tf.f0_hz << ","
                 << std::setprecision(4) << tf.env << ","
-                << std::setprecision(3) << tf.noisiness << ","
+                << std::setprecision(3) << tf.accent << ","
+                << tf.noisiness << ","
                 << std::setprecision(1) << tf.f1_hz << ","
                 << tf.f2_hz << "\n";
         }
     }
 
-    if (!vt::write_wav_stereo_f32(opts.offline_out, in_wav.sample_rate, out_frames.data(), out_frames.size(), err)) {
+    if (!opts.offline_out.empty() &&
+        !vt::write_wav_stereo_f32(opts.offline_out, in_wav.sample_rate, mix_frames.data(), n, err)) {
         std::cerr << "Error: " << err << "\n";
         return 1;
+    }
+    if (!opts.offline_stems.empty()) {
+        const struct { const char* sfx; const std::vector<vt::StereoSample>& buf; } s[6] = {
+            {"_mix.wav", mix_frames}, {"_kick.wav", kick_frames}, {"_snare.wav", snare_frames},
+            {"_hat.wav", hat_frames}, {"_tonal.wav", tonal_frames}, {"_dry.wav", dry_frames}};
+        for (const auto& it : s) {
+            if (!vt::write_wav_stereo_f32(opts.offline_stems + it.sfx, in_wav.sample_rate, it.buf.data(), n, err)) {
+                std::cerr << "Error: " << err << "\n";
+                return 1;
+            }
+        }
     }
 
     const auto& sm = engine.safety_metrics();
     std::cout << std::fixed << std::setprecision(4)
-              << "Offline complete: " << n << " frames @ " << in_wav.sample_rate << " Hz -> "
-              << opts.offline_out << " | peak=" << sm.peak_abs
+              << "Offline complete: " << n << " frames @ " << in_wav.sample_rate << " Hz"
+              << (opts.offline_out.empty() ? "" : (" -> " + opts.offline_out))
+              << " | peak=" << sm.peak_abs
               << " non_finite=" << sm.non_finite_count
               << " triggers(K/S/H)=" << kicks << "/" << snares << "/" << hats << "\n";
     return 0;
@@ -647,17 +829,18 @@ void run_check_setup(const std::vector<vt::AudioDeviceInfo>& devices) {
             std::cout << "  [OK]   Virtual bus: [" << d.id << "] " << d.name
                       << " (" << d.output_channels << "ch @ " << d.nominal_sample_rate << " Hz)\n";
         }
-        if (d.is_default_output && d.is_built_in_speakers) {
-            def_out_speakers = true;
-        }
+        if (d.is_default_output && d.is_built_in_speakers) def_out_speakers = true;
         if ((d.is_default_input || d.is_default_output) && d.is_bluetooth) {
             any_bt = true;
             std::cout << "  [WARN] Default Bluetooth device: [" << d.id << "] " << d.name
-                      << " (HFP call mode / wireless latency >> 15 ms)\n";
+                      << " (HFP call mode / wireless latency >> 15 ms; use --safe-bt-mic)\n";
+        }
+        if (d.is_default_input && looks_like_webcam_or_virtual(d.name)) {
+            std::cout << "  [WARN] Default input looks like a webcam/virtual device: [" << d.id << "] " << d.name << "\n";
         }
     }
     if (!has_blackhole) {
-        std::cout << "  [INFO] BlackHole 16ch not found. Install via: brew install blackhole-16ch (or https://existential.audio/blackhole/)\n";
+        std::cout << "  [INFO] BlackHole 16ch not found. Install via: brew install blackhole-16ch\n";
     }
     if (def_out_speakers) {
         std::cout << "  [WARN] Default output is built-in speakers — plug in wired headphones to avoid feedback.\n";
@@ -667,32 +850,85 @@ void run_check_setup(const std::vector<vt::AudioDeviceInfo>& devices) {
     if (!any_bt) {
         std::cout << "  [OK]   Default devices are non-Bluetooth.\n";
     }
-    std::cout << "  [INFO] If input is silent, grant Microphone access in System Settings -> Privacy & Security -> Microphone.\n";
+    std::cout << "  [INFO] Microphone access: System Settings -> Privacy & Security -> Microphone.\n";
 }
 
 std::optional<vt::AudioDeviceInfo> resolve_checked_or_report(const std::vector<vt::AudioDeviceInfo>& devices,
                                                              const std::string& query,
                                                              bool req_in,
                                                              bool req_out,
-                                                             const char* label) {
-    const auto res = vt::resolve_device_checked(devices, query, req_in, req_out);
-    if (res.device.has_value()) {
-        return res.device;
-    }
-    if (res.ambiguous) {
-        std::cerr << "Error: Ambiguous " << label << " match '" << query << "' ("
-                  << res.matches.size() << " candidates): ";
-        for (size_t i = 0; i < res.matches.size(); ++i) {
-            if (i > 0) std::cerr << ", ";
-            std::cerr << "[" << res.matches[i].id << "] " << res.matches[i].name;
+                                                             bool exact,
+                                                             const char* label,
+                                                             bool silent = false) {
+    const auto res = vt::resolve_device_checked(devices, query, req_in, req_out, exact);
+    if (res.device.has_value()) return res.device;
+    if (!silent) {
+        if (res.ambiguous) {
+            std::cerr << "Error: Ambiguous " << label << " match '" << query << "' ("
+                      << res.matches.size() << " candidates): ";
+            for (size_t i = 0; i < res.matches.size(); ++i) {
+                if (i > 0) std::cerr << ", ";
+                std::cerr << "[" << res.matches[i].id << "] " << res.matches[i].name;
+            }
+            std::cerr << "\n";
+        } else {
+            std::cerr << "Error: Unable to resolve " << label
+                      << (query.empty() ? "" : (" matching '" + query + "'"))
+                      << ". Run --list-devices to inspect available devices.\n";
         }
-        std::cerr << "\n";
-        return std::nullopt;
     }
-    std::cerr << "Error: Unable to resolve " << label
-              << (query.empty() ? "" : (" matching '" + query + "'"))
-              << ". Run --list-devices to inspect available devices.\n";
     return std::nullopt;
+}
+
+int run_calibrate(const CliOptions& opts, const vt::AudioDeviceInfo& in_dev, const vt::AudioDeviceInfo& out_dev) {
+    vt::AuhalConfig cfg;
+    cfg.input_device = in_dev;
+    cfg.output_device = out_dev;
+    cfg.no_primary_out = false;
+    cfg.buffer_frames = opts.buffer_frames;
+    cfg.sample_rate = opts.sample_rate;
+    cfg.follow_clock = true;
+    cfg.in_channel_1based = opts.in_ch;
+    cfg.dsp_config.bypass = true;
+    cfg.dsp_config.bypass_mode = vt::BypassMode::MuteWet;
+
+    vt::AuhalEngine engine;
+    std::string err;
+    if (!engine.start(cfg, err)) {
+        std::cerr << "Error starting calibration capture: " << err << "\n";
+        return 1;
+    }
+
+    std::cout << "Calibrating ambient noise on [" << in_dev.id << "] " << in_dev.name
+              << " for " << std::fixed << std::setprecision(1) << opts.calibrate_sec
+              << " s — please stay silent...\n" << std::flush;
+
+    double rms_sum = 0.0;
+    float peak_max = 0.0f;
+    size_t samples = 0;
+    const auto end_time = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(static_cast<int>(opts.calibrate_sec * 1000.0f));
+    while (std::chrono::steady_clock::now() < end_time && g_stop_requested == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto st = engine.snapshot_stats();
+        rms_sum += st.in_rms;
+        peak_max = std::max(peak_max, st.in_clean_peak_abs);
+        ++samples;
+    }
+    engine.stop();
+
+    const float avg_rms = (samples > 0) ? static_cast<float>(rms_sum / samples) : 0.0f;
+    const float avg_db = vt::lin_to_db(avg_rms);
+    const float peak_db = vt::lin_to_db(peak_max);
+    const float rec_gate = std::clamp(std::ceil(peak_db + 4.0f), -80.0f, -18.0f);
+    const float rec_thresh = std::clamp(std::ceil(avg_db + 10.0f), -70.0f, -20.0f);
+    const float rec_hpf = (avg_db > -55.0f) ? 80.0f : 40.0f;
+
+    std::cout << std::fixed << std::setprecision(1)
+              << "Ambient noise: avg=" << avg_db << " dBFS, peak=" << peak_db << " dBFS\n"
+              << "Recommended flags:\n"
+              << "  --gate " << rec_gate << " --hpf " << rec_hpf << " --thresh " << rec_thresh << "\n";
+    return 0;
 }
 
 }  // namespace
@@ -705,25 +941,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (opts.help) {
-        print_usage(std::cout, argv[0]);
-        return 0;
-    }
+    if (opts.help) { print_usage(std::cout, argv[0]); return 0; }
     if (opts.list_presets) {
-        for (const char* name : vt::list_preset_names()) {
-            std::cout << name << "\n";
+        for (const auto& info : vt::list_preset_infos()) {
+            std::cout << std::left << std::setw(14) << info.name << " - " << info.description << "\n";
         }
         return 0;
     }
     if (opts.list_midi) {
         std::cout << "MIDI Sources:\n";
-        for (const auto& s : vt::MidiIo::list_sources()) {
-            std::cout << "  " << s << "\n";
-        }
+        for (const auto& s : vt::MidiIo::list_sources()) std::cout << "  " << s << "\n";
         std::cout << "MIDI Destinations:\n";
-        for (const auto& d : vt::MidiIo::list_destinations()) {
-            std::cout << "  " << d << "\n";
-        }
+        for (const auto& d : vt::MidiIo::list_destinations()) std::cout << "  " << d << "\n";
         return 0;
     }
     if (!opts.save_profile_name.empty()) {
@@ -735,17 +964,16 @@ int main(int argc, char* argv[]) {
         std::cout << "Saved profile '" << opts.save_profile_name << "' to "
                   << profile_path(opts.save_profile_name) << "\n";
     }
-    if (!opts.offline_in.empty() || !opts.offline_out.empty()) {
+    if (!opts.offline_in.empty() || !opts.offline_out.empty() || !opts.offline_stems.empty()) {
         return run_offline(opts);
     }
 
-    const std::vector<vt::AudioDeviceInfo> devices = vt::enumerate_devices();
+    install_signal_handlers();
+
+    std::vector<vt::AudioDeviceInfo> devices = vt::enumerate_devices();
     if (opts.list_devices) {
-        if (opts.json_output) {
-            vt::print_device_list_json(devices, std::cout);
-        } else {
-            vt::print_device_list(devices, std::cout);
-        }
+        if (opts.json_output) vt::print_device_list_json(devices, std::cout);
+        else vt::print_device_list(devices, std::cout);
         return 0;
     }
     if (opts.check_setup) {
@@ -753,66 +981,97 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    const auto in_dev = resolve_checked_or_report(devices, opts.in_query, true, false, "input device");
-    if (!in_dev.has_value()) {
-        return 1;
+    std::optional<vt::AudioDeviceInfo> in_dev;
+    std::optional<vt::AudioDeviceInfo> out_dev;
+    std::optional<vt::AudioDeviceInfo> aux_dev;
+
+    bool waited_msg = false;
+    while (g_stop_requested == 0) {
+        devices = vt::enumerate_devices();
+        in_dev = resolve_checked_or_report(devices, opts.in_query, true, false, opts.exact_device, "input device", opts.wait_for_device);
+        if (!opts.no_primary_out) {
+            out_dev = resolve_checked_or_report(devices, opts.out_query, false, true, opts.exact_device, "primary output device", opts.wait_for_device);
+        }
+        if (opts.aux_out_query.has_value()) {
+            aux_dev = resolve_checked_or_report(devices, *opts.aux_out_query, false, true, opts.exact_device, "auxiliary output device", opts.wait_for_device);
+        }
+        const bool ok_in = in_dev.has_value();
+        const bool ok_out = opts.no_primary_out || out_dev.has_value();
+        const bool ok_aux = !opts.aux_out_query.has_value() || aux_dev.has_value();
+        if (ok_in && ok_out && ok_aux) break;
+        if (!opts.wait_for_device) return 1;
+        if (!waited_msg) {
+            std::cerr << "Waiting for audio devices to appear (Ctrl+C to cancel)...\n";
+            waited_msg = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    const auto out_dev = resolve_checked_or_report(devices, opts.out_query, false, true, "primary output device");
-    if (!out_dev.has_value()) {
-        return 1;
+    if (g_stop_requested != 0) return 0;
+
+    // Bluetooth HFP auto-safety: optionally switch mic to built-in MacBook microphone.
+    if (opts.safe_bt_mic && in_dev->is_bluetooth) {
+        for (const auto& d : devices) {
+            if (d.is_built_in_mic) {
+                std::cerr << "Info: Switched input from Bluetooth HFP mic '" << in_dev->name
+                          << "' to built-in mic '" << d.name << "' (--safe-bt-mic).\n";
+                in_dev = d;
+                break;
+            }
+        }
     }
-    if (opts.require_headphones && out_dev->is_built_in_speakers) {
+    if (opts.in_query.empty() && looks_like_webcam_or_virtual(in_dev->name)) {
+        std::cerr << "Warning: Default input looks like a webcam/virtual device ('" << in_dev->name
+                  << "'); pass --in <mic> if unintended.\n";
+    }
+    if (!opts.no_primary_out && opts.require_headphones && out_dev->is_built_in_speakers) {
         std::cerr << "Error: Refusing built-in speakers '" << out_dev->name
                   << "' (--require-headphones active). Plug in headphones or pass --out.\n";
         return 1;
     }
 
-    std::optional<vt::AudioDeviceInfo> aux_dev;
-    if (opts.aux_out_query.has_value()) {
-        if (opts.aux_out_query->empty()) {
-            std::cerr << "Error: --aux-out cannot be empty.\n";
-            return 1;
-        }
-        aux_dev = resolve_checked_or_report(devices, *opts.aux_out_query, false, true, "auxiliary output device");
-        if (!aux_dev.has_value()) {
-            return 1;
-        }
+    if (opts.calibrate_sec > 0.0f) {
+        const auto dummy_out = out_dev.has_value() ? *out_dev : *aux_dev;
+        return run_calibrate(opts, *in_dev, dummy_out);
     }
 
     if (opts.stems && !aux_dev.has_value()) {
         std::cerr << "Warning: --stems only routes to --aux-out (e.g. --aux-out \"BlackHole 16ch\"); ignored without --aux-out.\n";
-    } else if (opts.stems && aux_dev.has_value() && aux_dev->output_channels < 12) {
+    } else if (opts.stems && aux_dev.has_value() && aux_dev->output_channels < opts.stem_start_ch + 11) {
         std::cerr << "Warning: Auxiliary device '" << aux_dev->name << "' has only "
-                  << aux_dev->output_channels << " output channels; stem routing uses up to 12.\n";
+                  << aux_dev->output_channels << " output channels; stem routing uses up to 12 starting at ch "
+                  << opts.stem_start_ch << ".\n";
     }
-    if (out_dev->is_built_in_speakers) {
+    if (!opts.no_primary_out && out_dev->is_built_in_speakers) {
         std::cerr << "Warning: Output is built-in speakers ('" << out_dev->name
                   << "'); use wired headphones to prevent acoustic feedback.\n";
     }
-    if (in_dev->is_bluetooth || out_dev->is_bluetooth) {
-        std::cerr << "Warning: Bluetooth device detected (HFP call mode / wireless latency typically exceeds 15 ms target).\n";
+    if (in_dev->is_bluetooth || (!opts.no_primary_out && out_dev->is_bluetooth)) {
+        std::cerr << "Warning: Bluetooth device detected (wireless latency typically 100-250 ms, >> 15 ms target).\n";
     }
 
     vt::AuhalConfig cfg;
     cfg.input_device = *in_dev;
-    cfg.output_device = *out_dev;
+    if (out_dev.has_value()) cfg.output_device = *out_dev;
     cfg.aux_output_device = aux_dev;
+    cfg.no_primary_out = opts.no_primary_out;
     cfg.buffer_frames = opts.buffer_frames;
     cfg.sample_rate = opts.sample_rate;
     cfg.follow_clock = opts.follow_clock;
     cfg.in_channel_1based = opts.in_ch;
+    cfg.out_channel_1based = opts.out_ch;
     cfg.stems_mode = opts.stems;
+    cfg.stem_start_ch_1based = opts.stem_start_ch;
     cfg.dry_mix = opts.dry_mix;
     cfg.dsp_config = opts.dsp;
     cfg.ready_chime = opts.ready_chime;
     cfg.enable_midi_events = opts.midi_out_target.has_value();
-    cfg.midi_out.channel = static_cast<uint8_t>(opts.midi_ch - 1);
+    cfg.midi_out.drum_channel = static_cast<uint8_t>((opts.midi_drum_ch ? opts.midi_drum_ch : opts.midi_ch) - 1);
+    cfg.midi_out.tonal_channel = static_cast<uint8_t>((opts.midi_tonal_ch ? opts.midi_tonal_ch : opts.midi_ch) - 1);
     cfg.midi_out.kick_note = static_cast<uint8_t>(opts.midi_kick);
     cfg.midi_out.snare_note = static_cast<uint8_t>(opts.midi_snare);
     cfg.midi_out.hat_note = static_cast<uint8_t>(opts.midi_hat);
+    cfg.midi_out.retrigger_semitones = opts.midi_retrigger_st;
     cfg.enable_record_ring = !opts.record_wav.empty();
-
-    install_signal_handlers();
 
     vt::AuhalEngine engine;
     vt::MidiIo midi;
@@ -824,35 +1083,164 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const auto& preset_list = vt::list_preset_infos();
+    std::atomic<int> live_preset_idx{0};
+    for (size_t i = 0; i < preset_list.size(); ++i) {
+        if (opts.preset_name == preset_list[i].name) live_preset_idx.store(static_cast<int>(i));
+    }
+
     std::atomic<bool> live_bypass{opts.dsp.bypass};
+    std::atomic<bool> prev_bypass_pedal_high{false};
     std::atomic<bool> live_perc_mute{opts.dsp.perc_mute};
     std::atomic<bool> live_tonal_mute{opts.dsp.tonal_mute};
+    std::atomic<bool> live_breath_bypass{opts.dsp.breath_bypass};
+    std::atomic<int> live_voice{static_cast<int>(opts.dsp.voice)};
     std::atomic<float> live_dry{opts.dry_mix};
     std::atomic<float> live_gain_db{opts.input_gain_db};
+    std::atomic<float> live_perc_level{opts.dsp.perc_level};
+    std::atomic<float> live_tonal_level{opts.dsp.tonal_level};
     std::atomic<float> live_sub_level{opts.dsp.sub_level};
+    std::atomic<float> live_formant_st{12.0f * std::log2(std::max(0.5f, opts.dsp.formant_shift))};
+    std::atomic<float> live_q_scale{opts.dsp.resonator_q_scale};
+    std::atomic<float> live_drone_hz{opts.dsp.drone_hz};
+    std::atomic<float> live_drone_level{opts.dsp.drone_level};
+    std::atomic<float> live_perc_thresh{opts.dsp.perc_thresh_scale};
+    std::atomic<float> live_kick_thresh{opts.dsp.kick_thresh_scale};
+    std::atomic<float> live_snare_thresh{opts.dsp.snare_thresh_scale};
+    std::atomic<float> live_hat_thresh{opts.dsp.hat_thresh_scale};
+    std::atomic<float> live_perc_cooldown_ms{opts.dsp.perc_cooldown_ms};
+    std::atomic<float> live_min_f0{opts.dsp.min_f0_hz};
+    std::atomic<float> live_max_f0{opts.dsp.max_f0_hz};
+    std::atomic<bool> live_tonal_only{opts.dsp.tonal_only};
+    std::atomic<bool> live_perc_only{opts.dsp.perc_only};
+    std::atomic<bool> live_allow_overlap{opts.dsp.allow_overlap};
+    std::atomic<float> live_tonal_enter_db{opts.dsp.tonal_enter_db};
+    std::atomic<float> live_tonal_exit_db{opts.dsp.tonal_exit_db};
+    std::atomic<float> live_voicing_d_prime{opts.dsp.voicing_d_prime_exit};
+    std::atomic<float> live_kick_hz{opts.dsp.kick_freq_hz};
+    std::atomic<float> live_kick_decay{opts.dsp.kick_decay_ms};
+    std::atomic<float> live_snare_hz{opts.dsp.snare_freq_hz};
+    std::atomic<float> live_snare_decay{opts.dsp.snare_decay_ms};
+    std::atomic<float> live_hat_decay{opts.dsp.hat_decay_ms};
+
+    auto apply_preset_index = [&](int idx) {
+        if (preset_list.empty()) return;
+        const int n = static_cast<int>(preset_list.size());
+        idx = ((idx % n) + n) % n;
+        live_preset_idx.store(idx, std::memory_order_relaxed);
+        vt::EngineConfig pc = opts.dsp;
+        vt::apply_preset(preset_list[static_cast<size_t>(idx)].name, pc);
+        engine.apply_preset_config_rt(pc);
+        live_dry.store(pc.dry_mix, std::memory_order_relaxed);
+        live_voice.store(static_cast<int>(pc.voice), std::memory_order_relaxed);
+        live_breath_bypass.store(pc.breath_bypass, std::memory_order_relaxed);
+        live_sub_level.store(pc.sub_level, std::memory_order_relaxed);
+        live_drone_hz.store(pc.drone_hz, std::memory_order_relaxed);
+        live_drone_level.store(pc.drone_level, std::memory_order_relaxed);
+        live_perc_thresh.store(pc.perc_thresh_scale, std::memory_order_relaxed);
+        live_kick_thresh.store(pc.kick_thresh_scale, std::memory_order_relaxed);
+        live_snare_thresh.store(pc.snare_thresh_scale, std::memory_order_relaxed);
+        live_hat_thresh.store(pc.hat_thresh_scale, std::memory_order_relaxed);
+        live_perc_cooldown_ms.store(pc.perc_cooldown_ms, std::memory_order_relaxed);
+        live_min_f0.store(pc.min_f0_hz, std::memory_order_relaxed);
+        live_max_f0.store(pc.max_f0_hz, std::memory_order_relaxed);
+        live_tonal_only.store(pc.tonal_only, std::memory_order_relaxed);
+        live_perc_only.store(pc.perc_only, std::memory_order_relaxed);
+        live_allow_overlap.store(pc.allow_overlap, std::memory_order_relaxed);
+        live_tonal_enter_db.store(pc.tonal_enter_db, std::memory_order_relaxed);
+        live_tonal_exit_db.store(pc.tonal_exit_db, std::memory_order_relaxed);
+        live_voicing_d_prime.store(pc.voicing_d_prime_exit, std::memory_order_relaxed);
+        live_kick_hz.store(pc.kick_freq_hz, std::memory_order_relaxed);
+        live_kick_decay.store(pc.kick_decay_ms, std::memory_order_relaxed);
+        live_snare_hz.store(pc.snare_freq_hz, std::memory_order_relaxed);
+        live_snare_decay.store(pc.snare_decay_ms, std::memory_order_relaxed);
+        live_hat_decay.store(pc.hat_decay_ms, std::memory_order_relaxed);
+        live_formant_st.store(12.0f * std::log2(std::max(0.5f, pc.formant_shift)), std::memory_order_relaxed);
+        live_q_scale.store(pc.resonator_q_scale, std::memory_order_relaxed);
+        if (!opts.meter) {
+            std::cout << "Preset: " << preset_list[static_cast<size_t>(idx)].name
+                      << " — " << preset_list[static_cast<size_t>(idx)].description << "\n" << std::flush;
+        }
+    };
 
     if (opts.midi_in_target.has_value()) {
         std::string midi_err;
         auto on_cc = [&](uint8_t /*ch*/, uint8_t cc, uint8_t val) {
+            const float norm = static_cast<float>(val) / 127.0f;
             if (cc == opts.bypass_cc) {
-                const bool b = (val >= 64);
-                live_bypass.store(b, std::memory_order_relaxed);
-                engine.set_bypass(b);
+                const bool high = (val >= 64);
+                if (opts.bypass_cc_toggle) {
+                    const bool was_high = prev_bypass_pedal_high.exchange(high, std::memory_order_relaxed);
+                    if (high && !was_high) {
+                        const bool next = !live_bypass.load(std::memory_order_relaxed);
+                        live_bypass.store(next, std::memory_order_relaxed);
+                        engine.set_bypass(next);
+                    }
+                } else {
+                    live_bypass.store(high, std::memory_order_relaxed);
+                    engine.set_bypass(high);
+                }
             } else if (cc == opts.dry_cc) {
-                const float d = static_cast<float>(val) / 127.0f;
-                live_dry.store(d, std::memory_order_relaxed);
-                engine.set_dry_mix(d);
+                live_dry.store(norm, std::memory_order_relaxed);
+                engine.set_dry_mix(norm);
             } else if (cc == opts.perc_mute_cc) {
                 const bool m = (val >= 64);
                 live_perc_mute.store(m, std::memory_order_relaxed);
                 engine.set_perc_mute(m);
+            } else if (cc == opts.tonal_mute_cc) {
+                const bool m = (val >= 64);
+                live_tonal_mute.store(m, std::memory_order_relaxed);
+                engine.set_tonal_mute(m);
             } else if (cc == opts.sub_cc) {
-                const float s = 2.0f * static_cast<float>(val) / 127.0f;
+                const float s = 2.0f * norm;
                 live_sub_level.store(s, std::memory_order_relaxed);
                 engine.set_sub_level(s);
+            } else if (cc == opts.drone_hz_cc) {
+                const float hz = 55.0f * std::pow(8.0f, norm);
+                live_drone_hz.store(hz, std::memory_order_relaxed);
+                engine.set_drone(hz, live_drone_level.load(std::memory_order_relaxed));
+            } else if (cc == opts.kick_hz_cc) {
+                const float hz = 25.0f + 95.0f * norm;
+                live_kick_hz.store(hz, std::memory_order_relaxed);
+                engine.set_drum_tuning(hz, live_kick_decay.load(), live_snare_hz.load(), live_snare_decay.load(), live_hat_decay.load());
+            } else if (cc == opts.kick_decay_cc) {
+                const float ms = 30.0f + 570.0f * norm;
+                live_kick_decay.store(ms, std::memory_order_relaxed);
+                engine.set_drum_tuning(live_kick_hz.load(), ms, live_snare_hz.load(), live_snare_decay.load(), live_hat_decay.load());
+            } else if (cc == opts.snare_hz_cc) {
+                const float hz = 100.0f + 300.0f * norm;
+                live_snare_hz.store(hz, std::memory_order_relaxed);
+                engine.set_drum_tuning(live_kick_hz.load(), live_kick_decay.load(), hz, live_snare_decay.load(), live_hat_decay.load());
+            } else if (cc == opts.snare_decay_cc) {
+                const float ms = 20.0f + 380.0f * norm;
+                live_snare_decay.store(ms, std::memory_order_relaxed);
+                engine.set_drum_tuning(live_kick_hz.load(), live_kick_decay.load(), live_snare_hz.load(), ms, live_hat_decay.load());
+            } else if (cc == opts.hat_decay_cc) {
+                const float ms = 10.0f + 190.0f * norm;
+                live_hat_decay.store(ms, std::memory_order_relaxed);
+                engine.set_drum_tuning(live_kick_hz.load(), live_kick_decay.load(), live_snare_hz.load(), live_snare_decay.load(), ms);
+            } else if (cc == opts.perc_thresh_cc) {
+                const float sc = 0.25f + 2.75f * norm;
+                live_perc_thresh.store(sc, std::memory_order_relaxed);
+                engine.set_perc_thresh(sc, live_kick_thresh.load(), live_snare_thresh.load(), live_hat_thresh.load(), live_perc_cooldown_ms.load());
+            } else if (cc == opts.formant_shift_cc) {
+                const float st = -12.0f + 24.0f * norm;
+                live_formant_st.store(st, std::memory_order_relaxed);
+                engine.set_formant_shift(std::pow(2.0f, st / 12.0f));
+            } else if (cc == opts.resonator_q_cc) {
+                const float q = 0.25f + 3.75f * norm;
+                live_q_scale.store(q, std::memory_order_relaxed);
+                engine.set_resonator_q_scale(q);
+            } else if (cc == opts.voice_cc) {
+                const int v = std::clamp(static_cast<int>(std::lround(norm * 4.0f)), 0, 4);
+                live_voice.store(v, std::memory_order_relaxed);
+                engine.set_voice(static_cast<vt::SynthVoice>(v));
             }
         };
-        if (!midi.start_input(*opts.midi_in_target, on_cc, midi_err)) {
+        auto on_pc = [&](uint8_t /*ch*/, uint8_t prog) {
+            if (prog < preset_list.size()) apply_preset_index(static_cast<int>(prog));
+        };
+        if (!midi.start_input(*opts.midi_in_target, on_cc, midi_err, on_pc)) {
             std::cerr << "Error: " << midi_err << "\n";
             return 1;
         }
@@ -875,37 +1263,51 @@ int main(int argc, char* argv[]) {
     }
 
     const vt::AuhalStats init_stats = engine.snapshot_stats();
-    const double in_ms = 1000.0 * static_cast<double>(init_stats.actual_in_frames) / init_stats.actual_in_sr;
-    const double prefill_ms = 1000.0 * static_cast<double>(init_stats.target_prefill_primary) / init_stats.engine_sr;
-    const double out_ms = 1000.0 * static_cast<double>(init_stats.actual_out_frames) / init_stats.actual_out_sr;
-
     std::cout << std::fixed << std::setprecision(2)
               << "voice-transducer running (Ctrl+C to stop)\n"
               << "  Input   : [" << in_dev->id << "] " << in_dev->name
               << " (" << in_dev->input_channels << "ch";
     if (opts.in_ch > 0) std::cout << ", ch " << opts.in_ch;
-    std::cout << ", " << init_stats.actual_in_sr << " Hz, " << init_stats.actual_in_frames << " frames)\n"
-              << "  Primary : [" << out_dev->id << "] " << out_dev->name
-              << " (" << out_dev->output_channels << "ch, " << init_stats.actual_out_sr
-              << " Hz, " << init_stats.actual_out_frames << " frames, prefill "
-              << init_stats.target_prefill_primary << " frames)\n";
+    std::cout << ", " << init_stats.actual_in_sr << " Hz, " << init_stats.actual_in_frames << " frames)\n";
+    if (!opts.no_primary_out) {
+        std::cout << "  Primary : [" << out_dev->id << "] " << out_dev->name
+                  << " (" << out_dev->output_channels << "ch, ch " << opts.out_ch << "-" << (opts.out_ch + 1)
+                  << ", " << init_stats.actual_out_sr << " Hz, " << init_stats.actual_out_frames << " frames)\n";
+    }
     if (aux_dev.has_value()) {
         std::cout << "  Aux Out : [" << aux_dev->id << "] " << aux_dev->name
                   << " (" << aux_dev->output_channels << "ch, " << init_stats.actual_aux_sr
-                  << " Hz, " << init_stats.actual_aux_frames << " frames, prefill "
-                  << init_stats.target_prefill_aux << " frames"
-                  << (opts.stems ? ", stems ch1-12" : "") << ")\n";
+                  << " Hz, " << init_stats.actual_aux_frames << " frames"
+                  << (opts.stems ? (", stems ch" + std::to_string(opts.stem_start_ch) + "-" + std::to_string(opts.stem_start_ch + 11)) : "") << ")\n";
     }
-    std::cout << "  Engine  : " << init_stats.engine_sr << " Hz, dry-mix " << opts.dry_mix
-              << ", gain " << opts.input_gain_db << " dB"
-              << (opts.preset_name.empty() ? "" : (", preset " + opts.preset_name))
-              << ", software+buffer round-trip ~" << (in_ms + prefill_ms + out_ms) << " ms\n"
-              << std::flush;
+    if (init_stats.clock_mismatch) {
+        std::cerr << "Warning: CLOCK MISMATCH detected (in=" << init_stats.actual_in_sr
+                  << " Hz, out=" << init_stats.actual_out_sr << " Hz, aux=" << init_stats.actual_aux_sr
+                  << " Hz) — drifting/resampling active. Align rates in Audio MIDI Setup for zero resampling.\n";
+    }
+    std::cout << "  Engine  : " << init_stats.engine_sr << " Hz, voice=" << vt::voice_name(opts.dsp.voice)
+              << ", dry=" << opts.dry_mix << ", gain=" << opts.input_gain_db << " dB"
+              << (opts.preset_name.empty() ? "" : (", preset=" + opts.preset_name)) << "\n" << std::flush;
 
     TerminalRawGuard tty_guard;
-    if (opts.hotkeys) {
-        tty_guard.enable();
-    }
+    if (opts.hotkeys) tty_guard.enable();
+
+    auto print_status_line = [&]() {
+        const auto st = engine.snapshot_stats();
+        std::cout << std::fixed << std::setprecision(1)
+                  << (live_bypass.load() ? "[BYP]" : "[LIVE]")
+                  << (live_perc_mute.load() ? " [PMUTE]" : "")
+                  << (live_tonal_mute.load() ? " [TMUTE]" : "")
+                  << " preset=" << preset_list[static_cast<size_t>(live_preset_idx.load())].name
+                  << " voice=" << vt::voice_name(static_cast<vt::SynthVoice>(live_voice.load()))
+                  << " gain=" << live_gain_db.load() << "dB"
+                  << " dry=" << live_dry.load()
+                  << " sub=" << live_sub_level.load()
+                  << " pth=" << live_perc_thresh.load()
+                  << " fsh=" << live_formant_st.load() << "st"
+                  << " in=" << vt::lin_to_db(st.in_clean_rms) << "dB"
+                  << " out=" << vt::lin_to_db(st.out_rms) << "dB\n" << std::flush;
+    };
 
     int exit_code = 0;
     bool reconnecting = false;
@@ -918,13 +1320,9 @@ int main(int argc, char* argv[]) {
     const auto flush_midi = [&]() {
         if (opts.midi_out_target.has_value()) {
             const size_t n_midi = engine.drain_midi_events(midi_buf.data(), midi_buf.size());
-            if (n_midi > 0) {
-                midi.send_batch(midi_buf.data(), n_midi);
-            }
+            if (n_midi > 0) midi.send_batch(midi_buf.data(), n_midi);
             const auto offs = engine.active_note_offs();
-            if (!offs.empty()) {
-                midi.send_batch(offs.data(), offs.size());
-            }
+            if (!offs.empty()) midi.send_batch(offs.data(), offs.size());
         }
     };
 
@@ -935,9 +1333,7 @@ int main(int argc, char* argv[]) {
     while (g_stop_requested == 0 && (engine.is_running() || reconnecting)) {
         if (opts.midi_out_target.has_value() && engine.is_running()) {
             const size_t n_midi = engine.drain_midi_events(midi_buf.data(), midi_buf.size());
-            if (n_midi > 0) {
-                midi.send_batch(midi_buf.data(), n_midi);
-            }
+            if (n_midi > 0) midi.send_batch(midi_buf.data(), n_midi);
         }
         if (recorder.is_open() && engine.is_running()) {
             size_t n_rec = engine.drain_record_samples(rec_buf.data(), rec_buf.size());
@@ -949,6 +1345,7 @@ int main(int argc, char* argv[]) {
         if (opts.hotkeys && tty_guard.active) {
             char ch = 0;
             while (read(STDIN_FILENO, &ch, 1) == 1) {
+                bool changed = true;
                 if (ch == 'm' || ch == ' ') {
                     const bool b = !live_bypass.load(std::memory_order_relaxed);
                     live_bypass.store(b, std::memory_order_relaxed);
@@ -961,25 +1358,84 @@ int main(int argc, char* argv[]) {
                     const bool m = !live_tonal_mute.load(std::memory_order_relaxed);
                     live_tonal_mute.store(m, std::memory_order_relaxed);
                     engine.set_tonal_mute(m);
+                } else if (ch == 'b') {
+                    const bool bb = !live_breath_bypass.load(std::memory_order_relaxed);
+                    live_breath_bypass.store(bb, std::memory_order_relaxed);
+                    engine.set_breath_bypass(bb);
+                } else if (ch == 'v') {
+                    const int v = (live_voice.load(std::memory_order_relaxed) + 1) % 5;
+                    live_voice.store(v, std::memory_order_relaxed);
+                    engine.set_voice(static_cast<vt::SynthVoice>(v));
+                } else if (ch == ',') {
+                    apply_preset_index(live_preset_idx.load() - 1);
+                    changed = false;
+                } else if (ch == '.') {
+                    apply_preset_index(live_preset_idx.load() + 1);
+                    changed = false;
                 } else if (ch == '[') {
-                    const float d = std::max(0.0f, live_dry.load(std::memory_order_relaxed) - 0.1f);
-                    live_dry.store(d, std::memory_order_relaxed);
-                    engine.set_dry_mix(d);
+                    const float d = std::max(0.0f, live_dry.load() - 0.1f);
+                    live_dry.store(d); engine.set_dry_mix(d);
                 } else if (ch == ']') {
-                    const float d = std::min(1.0f, live_dry.load(std::memory_order_relaxed) + 0.1f);
-                    live_dry.store(d, std::memory_order_relaxed);
-                    engine.set_dry_mix(d);
+                    const float d = std::min(1.0f, live_dry.load() + 0.1f);
+                    live_dry.store(d); engine.set_dry_mix(d);
                 } else if (ch == '-') {
-                    const float g = std::max(-24.0f, live_gain_db.load(std::memory_order_relaxed) - 3.0f);
-                    live_gain_db.store(g, std::memory_order_relaxed);
-                    engine.set_input_gain(vt::db_to_lin(g));
+                    const float g = std::max(-24.0f, live_gain_db.load() - 3.0f);
+                    live_gain_db.store(g); engine.set_input_gain(vt::db_to_lin(g));
                 } else if (ch == '=' || ch == '+') {
-                    const float g = std::min(36.0f, live_gain_db.load(std::memory_order_relaxed) + 3.0f);
-                    live_gain_db.store(g, std::memory_order_relaxed);
-                    engine.set_input_gain(vt::db_to_lin(g));
+                    const float g = std::min(36.0f, live_gain_db.load() + 3.0f);
+                    live_gain_db.store(g); engine.set_input_gain(vt::db_to_lin(g));
+                } else if (ch == 's') {
+                    const float s = std::max(0.0f, live_sub_level.load() - 0.1f);
+                    live_sub_level.store(s); engine.set_sub_level(s);
+                } else if (ch == 'S') {
+                    const float s = std::min(2.0f, live_sub_level.load() + 0.1f);
+                    live_sub_level.store(s); engine.set_sub_level(s);
+                } else if (ch == 'k') {
+                    const float v = std::max(0.0f, live_perc_level.load() - 0.1f);
+                    live_perc_level.store(v); engine.set_perc_level(v);
+                } else if (ch == 'K') {
+                    const float v = std::min(2.0f, live_perc_level.load() + 0.1f);
+                    live_perc_level.store(v); engine.set_perc_level(v);
+                } else if (ch == 'l') {
+                    const float v = std::max(0.0f, live_tonal_level.load() - 0.1f);
+                    live_tonal_level.store(v); engine.set_tonal_level(v);
+                } else if (ch == 'L') {
+                    const float v = std::min(2.0f, live_tonal_level.load() + 0.1f);
+                    live_tonal_level.store(v); engine.set_tonal_level(v);
+                } else if (ch == 'f') {
+                    const float st = std::max(-12.0f, live_formant_st.load() - 1.0f);
+                    live_formant_st.store(st); engine.set_formant_shift(std::pow(2.0f, st / 12.0f));
+                } else if (ch == 'F') {
+                    const float st = std::min(12.0f, live_formant_st.load() + 1.0f);
+                    live_formant_st.store(st); engine.set_formant_shift(std::pow(2.0f, st / 12.0f));
+                } else if (ch == 'r') {
+                    const float q = std::max(0.25f, live_q_scale.load() - 0.2f);
+                    live_q_scale.store(q); engine.set_resonator_q_scale(q);
+                } else if (ch == 'R') {
+                    const float q = std::min(4.0f, live_q_scale.load() + 0.2f);
+                    live_q_scale.store(q); engine.set_resonator_q_scale(q);
+                } else if (ch == 'd') {
+                    const float lv = std::max(0.0f, live_drone_level.load() - 0.05f);
+                    live_drone_level.store(lv); engine.set_drone(live_drone_hz.load() > 0 ? live_drone_hz.load() : 130.81f, lv);
+                } else if (ch == 'D') {
+                    const float lv = std::min(1.0f, live_drone_level.load() + 0.05f);
+                    live_drone_level.store(lv); engine.set_drone(live_drone_hz.load() > 0 ? live_drone_hz.load() : 130.81f, lv);
+                } else if (ch == '{') {
+                    const float sc = std::max(0.1f, live_perc_thresh.load() - 0.1f);
+                    live_perc_thresh.store(sc); engine.set_perc_thresh(sc, live_kick_thresh.load(), live_snare_thresh.load(), live_hat_thresh.load(), live_perc_cooldown_ms.load());
+                } else if (ch == '}') {
+                    const float sc = std::min(4.0f, live_perc_thresh.load() + 0.1f);
+                    live_perc_thresh.store(sc); engine.set_perc_thresh(sc, live_kick_thresh.load(), live_snare_thresh.load(), live_hat_thresh.load(), live_perc_cooldown_ms.load());
+                } else if (ch == '?') {
+                    print_status_line();
+                    changed = false;
                 } else if (ch == 'q') {
                     g_stop_requested = 1;
+                    changed = false;
+                } else {
+                    changed = false;
                 }
+                if (changed && !opts.meter) print_status_line();
             }
         }
 
@@ -1002,27 +1458,60 @@ int main(int argc, char* argv[]) {
             if (now - last_reconnect_try >= std::chrono::milliseconds(400)) {
                 last_reconnect_try = now;
                 const auto fresh = vt::enumerate_devices();
-                const auto r_in = vt::resolve_device_checked(fresh, opts.in_query, true, false).device;
-                const auto r_out = vt::resolve_device_checked(fresh, opts.out_query, false, true).device;
+                const auto r_in = vt::resolve_device_checked(fresh, opts.in_query, true, false, opts.exact_device).device;
+                std::optional<vt::AudioDeviceInfo> r_out;
+                if (!opts.no_primary_out) {
+                    r_out = vt::resolve_device_checked(fresh, opts.out_query, false, true, opts.exact_device).device;
+                }
                 std::optional<vt::AudioDeviceInfo> r_aux;
                 if (opts.aux_out_query.has_value()) {
-                    r_aux = vt::resolve_device_checked(fresh, *opts.aux_out_query, false, true).device;
+                    r_aux = vt::resolve_device_checked(fresh, *opts.aux_out_query, false, true, opts.exact_device).device;
                 }
-                const bool safe_out = r_out.has_value() && (!opts.require_headphones || !r_out->is_built_in_speakers);
+                const bool safe_out = opts.no_primary_out || (r_out.has_value() && (!opts.require_headphones || !r_out->is_built_in_speakers));
                 if (r_in.has_value() && safe_out && (!opts.aux_out_query.has_value() || r_aux.has_value())) {
                     cfg.input_device = *r_in;
-                    cfg.output_device = *r_out;
+                    if (r_out.has_value()) cfg.output_device = *r_out;
                     cfg.aux_output_device = r_aux;
+                    cfg.ready_chime = false;  // Do not re-trigger chime on reconnect.
                     cfg.dry_mix = live_dry.load(std::memory_order_relaxed);
+                    cfg.dsp_config.dry_mix = cfg.dry_mix;
                     cfg.dsp_config.bypass = live_bypass.load(std::memory_order_relaxed);
                     cfg.dsp_config.perc_mute = live_perc_mute.load(std::memory_order_relaxed);
                     cfg.dsp_config.tonal_mute = live_tonal_mute.load(std::memory_order_relaxed);
+                    cfg.dsp_config.breath_bypass = live_breath_bypass.load(std::memory_order_relaxed);
+                    cfg.dsp_config.voice = static_cast<vt::SynthVoice>(live_voice.load(std::memory_order_relaxed));
+                    cfg.dsp_config.formant_shift = std::pow(2.0f, live_formant_st.load(std::memory_order_relaxed) / 12.0f);
+                    cfg.dsp_config.resonator_q_scale = live_q_scale.load(std::memory_order_relaxed);
+                    cfg.dsp_config.drone_hz = live_drone_hz.load(std::memory_order_relaxed);
+                    cfg.dsp_config.drone_level = live_drone_level.load(std::memory_order_relaxed);
                     cfg.dsp_config.input_gain = vt::db_to_lin(live_gain_db.load(std::memory_order_relaxed));
                     cfg.dsp_config.sub_level = live_sub_level.load(std::memory_order_relaxed);
+                    cfg.dsp_config.perc_level = live_perc_level.load(std::memory_order_relaxed);
+                    cfg.dsp_config.tonal_level = live_tonal_level.load(std::memory_order_relaxed);
+                    cfg.dsp_config.perc_thresh_scale = live_perc_thresh.load(std::memory_order_relaxed);
+                    cfg.dsp_config.kick_thresh_scale = live_kick_thresh.load(std::memory_order_relaxed);
+                    cfg.dsp_config.snare_thresh_scale = live_snare_thresh.load(std::memory_order_relaxed);
+                    cfg.dsp_config.hat_thresh_scale = live_hat_thresh.load(std::memory_order_relaxed);
+                    cfg.dsp_config.perc_cooldown_ms = live_perc_cooldown_ms.load(std::memory_order_relaxed);
+                    cfg.dsp_config.min_f0_hz = live_min_f0.load(std::memory_order_relaxed);
+                    cfg.dsp_config.max_f0_hz = live_max_f0.load(std::memory_order_relaxed);
+                    cfg.dsp_config.tonal_only = live_tonal_only.load(std::memory_order_relaxed);
+                    cfg.dsp_config.perc_only = live_perc_only.load(std::memory_order_relaxed);
+                    cfg.dsp_config.allow_overlap = live_allow_overlap.load(std::memory_order_relaxed);
+                    cfg.dsp_config.tonal_enter_db = live_tonal_enter_db.load(std::memory_order_relaxed);
+                    cfg.dsp_config.tonal_exit_db = live_tonal_exit_db.load(std::memory_order_relaxed);
+                    cfg.dsp_config.voicing_d_prime_exit = live_voicing_d_prime.load(std::memory_order_relaxed);
+                    cfg.dsp_config.kick_freq_hz = live_kick_hz.load(std::memory_order_relaxed);
+                    cfg.dsp_config.kick_decay_ms = live_kick_decay.load(std::memory_order_relaxed);
+                    cfg.dsp_config.snare_freq_hz = live_snare_hz.load(std::memory_order_relaxed);
+                    cfg.dsp_config.snare_decay_ms = live_snare_decay.load(std::memory_order_relaxed);
+                    cfg.dsp_config.hat_decay_ms = live_hat_decay.load(std::memory_order_relaxed);
                     std::string re_err;
                     if (engine.start(cfg, re_err)) {
                         reconnecting = false;
                         std::cerr << "Reconnected successfully.\n";
+                    } else {
+                        std::cerr << "Reconnect attempt failed: " << re_err << "\n";
                     }
                 }
             }
@@ -1033,7 +1522,8 @@ int main(int argc, char* argv[]) {
             if (now - last_meter >= std::chrono::milliseconds(100)) {
                 last_meter = now;
                 const auto st = engine.snapshot_stats();
-                const float in_db = vt::lin_to_db(st.in_rms);
+                const float in_db = vt::lin_to_db(st.in_clean_rms);
+                const float pk_db = vt::lin_to_db(st.in_clean_peak_abs);
                 const float out_db = vt::lin_to_db(st.out_rms);
                 const char k_ch = (st.kick_count > prev_k) ? 'K' : '.';
                 const char s_ch = (st.snare_count > prev_s) ? 'S' : '.';
@@ -1043,15 +1533,23 @@ int main(int argc, char* argv[]) {
                 prev_h = st.hat_count;
                 std::cout << "\r" << std::fixed << std::setprecision(1)
                           << "IN:" << std::setw(5) << in_db << "dB "
+                          << "PK:" << std::setw(5) << pk_db << "dB "
+                          << "GAIN:" << std::setw(4) << live_gain_db.load() << " "
+                          << "G:" << (st.gate_gain > 0.5f ? "O" : "-") << " "
+                          << "GR:" << std::setw(4) << st.gr_db << " "
                           << "OUT:" << std::setw(5) << out_db << "dB "
-                          << "KNEE:" << st.clipped_count << " "
-                          << "F0:" << std::setw(6) << (st.last_voiced ? st.last_f0_hz : 0.0f) << "Hz("
+                          << "DRY:" << std::setprecision(2) << live_dry.load() << " "
+                          << "SUB:" << live_sub_level.load() << " "
+                          << std::setprecision(1)
+                          << "F0:" << std::setw(5) << (st.last_voiced ? st.last_f0_hz : 0.0f) << "("
                           << (st.last_voiced ? format_note_cents(st.last_f0_hz) : "--") << ") "
                           << "F1:" << std::setw(3) << static_cast<int>(st.last_f1_hz) << " "
                           << "F2:" << std::setw(4) << static_cast<int>(st.last_f2_hz) << " "
                           << "[" << k_ch << s_ch << h_ch << "] "
-                          << (live_bypass.load(std::memory_order_relaxed) ? "[BYP]" : "[LIVE]")
-                          << "   " << std::flush;
+                          << (live_bypass.load() ? (opts.dsp.bypass_mode == vt::BypassMode::MuteWet ? "[MUTE]" : "[BYP]") : "[LIVE]")
+                          << (live_perc_mute.load() ? "[PMUTE]" : "")
+                          << (live_tonal_mute.load() ? "[TMUTE]" : "")
+                          << "  " << std::flush;
             }
         }
 
@@ -1076,17 +1574,19 @@ int main(int argc, char* argv[]) {
               << std::fixed << std::setprecision(3)
               << "\n--- voice-transducer summary ---\n"
               << "  Callbacks (in/out/aux) : " << final_stats.input_callbacks << " / "
-              << final_stats.output_callbacks << " / " << final_stats.aux_callbacks << "\n"
-              << "  Primary xruns (u/o)    : " << final_stats.primary_underruns << " / "
-              << final_stats.primary_overruns << "\n";
+              << final_stats.output_callbacks << " / " << final_stats.aux_callbacks << "\n";
+    if (!opts.no_primary_out) {
+        std::cout << "  Primary xruns (u/o)    : " << final_stats.primary_underruns << " / "
+                  << final_stats.primary_overruns << "\n";
+    }
     if (aux_dev.has_value()) {
         std::cout << "  Aux xruns (u/o)        : " << final_stats.aux_underruns << " / "
                   << final_stats.aux_overruns << "\n";
     }
     std::cout << "  Callback time avg/max  : " << final_stats.avg_callback_ms << " ms / "
               << final_stats.max_callback_ms << " ms\n"
-              << "  Peak / knee / non-fin  : " << final_stats.peak_abs << " / "
-              << final_stats.clipped_count << " / " << final_stats.non_finite_count << "\n"
+              << "  Peak / GR / non-fin    : " << final_stats.peak_abs << " / "
+              << final_stats.gr_db << " dB / " << final_stats.non_finite_count << "\n"
               << "  Triggers (K / S / H)   : " << final_stats.kick_count << " / "
               << final_stats.snare_count << " / " << final_stats.hat_count << "\n";
     if (!opts.record_wav.empty()) {

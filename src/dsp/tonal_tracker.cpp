@@ -10,9 +10,9 @@ namespace vt {
 namespace {
 
 constexpr std::array<float, 3> kF1Centers = {320.0f, 520.0f, 760.0f};
-constexpr std::array<float, 3> kF2Centers = {950.0f, 1450.0f, 2150.0f};
+constexpr std::array<float, 4> kF2Centers = {900.0f, 1450.0f, 2150.0f, 2750.0f};
 const std::array<float, 3> kLogF1Centers = {std::log(320.0f), std::log(520.0f), std::log(760.0f)};
-const std::array<float, 3> kLogF2Centers = {std::log(950.0f), std::log(1450.0f), std::log(2150.0f)};
+const std::array<float, 4> kLogF2Centers = {std::log(900.0f), std::log(1450.0f), std::log(2150.0f), std::log(2750.0f)};
 
 inline float calc_ema_alpha(float tau_sec, float fs) noexcept {
     return 1.0f - std::exp(-1.0f / std::max(1.0f, tau_sec * fs));
@@ -68,11 +68,11 @@ void TonalTracker::configure(float sample_rate,
                              float max_f0_hz,
                              float enter_db,
                              float exit_db,
-                             float wind_hpf_hz) noexcept {
+                             float wind_hpf_hz,
+                             float voicing_d_prime_exit) noexcept {
     sample_rate_ = clampf(sample_rate, kMinSampleRate, kMaxSampleRate);
-    min_f0_hz_ = std::isfinite(min_f0_hz) ? clampf(min_f0_hz, 30.0f, 200.0f) : 75.0f;
-    max_f0_hz_ = std::isfinite(max_f0_hz) ? clampf(max_f0_hz, std::max(200.0f, min_f0_hz_ + 50.0f), 2000.0f) : 800.0f;
     wind_hpf_hz_ = std::isfinite(wind_hpf_hz) ? clampf(wind_hpf_hz, 5.0f, 300.0f) : 5.0f;
+    set_voicing_d_prime_exit(voicing_d_prime_exit);
 
     // 1st-order DC/wind HPF.
     const float k = std::tan(kPi * wind_hpf_hz_ / sample_rate_);
@@ -81,33 +81,21 @@ void TonalTracker::configure(float sample_rate,
     dc_b1_ = -dc_b0_;
     dc_a1_ = (k - 1.0f) / denom;
 
-    // Pitch bandpass: 1st-order HPF (65 Hz default, lowered when min_f0_hz_ < 75 Hz) +
-    // 2nd-order Butterworth LPF (750 Hz default, raised when max_f0_hz_ > 800 Hz).
-    const float pitch_hp_fc = (min_f0_hz_ < 74.0f) ? clampf(0.75f * min_f0_hz_, 18.0f, 65.0f) : 65.0f;
-    const float pitch_lp_fc = (max_f0_hz_ > 801.0f) ? clampf(max_f0_hz_ * 1.15f, 750.0f, 0.42f * sample_rate_) : 750.0f;
-    const float kp = std::tan(kPi * clampf(pitch_hp_fc, 10.0f, 0.45f * sample_rate_) / sample_rate_);
-    const float denom_p = 1.0f + kp;
-    pitch_hpf_b0_ = 1.0f / denom_p;
-    pitch_hpf_b1_ = -pitch_hpf_b0_;
-    pitch_hpf_a1_ = (kp - 1.0f) / denom_p;
-    design_lpf(pitch_lp_fc, sample_rate_, pitch_lpf_.b0, pitch_lpf_.b1, pitch_lpf_.b2, pitch_lpf_.a1, pitch_lpf_.a2);
-
     // High-band energy HPF (> 2500 Hz) for breathiness.
     design_hpf(2500.0f, sample_rate_, breath_hpf_.b0, breath_hpf_.b1, breath_hpf_.b2, breath_hpf_.a1, breath_hpf_.a2);
 
-    // 3 F1 subbands and 3 F2 subbands (Q = 3.5 constant-0dB-peak RBJ BPF).
+    // 3 F1 subbands and 4 F2 subbands (650-3000 Hz, Q = 3.5 constant-0dB-peak RBJ BPF).
     for (size_t i = 0; i < 3; ++i) {
         design_bpf_q(kF1Centers[i], 3.5f, sample_rate_, f1_bands_[i].b0, f1_bands_[i].b1, f1_bands_[i].b2, f1_bands_[i].a1, f1_bands_[i].a2);
+    }
+    for (size_t i = 0; i < 4; ++i) {
         design_bpf_q(kF2Centers[i], 3.5f, sample_rate_, f2_bands_[i].b0, f2_bands_[i].b1, f2_bands_[i].b2, f2_bands_[i].a1, f2_bands_[i].a2);
     }
 
     window_size_ = std::max(16, static_cast<int>(std::lround(sample_rate_ * 0.003333f)));
     hop_size_ = std::max(1, static_cast<int>(std::lround(sample_rate_ * 0.0005f)));
-    tau_min_ = std::max(2, static_cast<int>(std::floor(sample_rate_ / max_f0_hz_)));
-    const int max_allowed_tau = std::min(static_cast<int>(kMaxTau), static_cast<int>(kRingCapacity) - window_size_ - 2);
-    tau_max_ = clampf(static_cast<float>(std::floor(sample_rate_ / min_f0_hz_)),
-                      static_cast<float>(tau_min_ + 2),
-                      static_cast<float>(max_allowed_tau));
+    min_f0_hz_ = -1.0f;  // Force set_f0_range() to initialize bandpass & lag bounds.
+    set_f0_range(min_f0_hz, max_f0_hz);
     marginal_threshold_samples_ = std::max(hop_size_, static_cast<int>(std::lround(0.002f * sample_rate_)));
     onset_snap_window_samples_ = std::max(hop_size_, static_cast<int>(std::lround(0.010f * sample_rate_)));
 
@@ -133,6 +121,35 @@ void TonalTracker::set_thresholds_db(float enter_db, float exit_db) noexcept {
     snap_rms_thresh_ = db_to_lin(std::min(-10.0f, ent + 5.0f));
 }
 
+void TonalTracker::set_voicing_d_prime_exit(float d_prime_exit) noexcept {
+    voicing_d_prime_exit_ = std::isfinite(d_prime_exit) ? clampf(d_prime_exit, 0.20f, 0.65f) : 0.30f;
+}
+
+void TonalTracker::set_f0_range(float min_f0_hz, float max_f0_hz) noexcept {
+    const float new_min = std::isfinite(min_f0_hz) ? clampf(min_f0_hz, 30.0f, 200.0f) : 75.0f;
+    const float new_max = std::isfinite(max_f0_hz) ? clampf(max_f0_hz, std::max(200.0f, new_min + 50.0f), 2000.0f) : 800.0f;
+    if (std::abs(new_min - min_f0_hz_) < 1e-4f && std::abs(new_max - max_f0_hz_) < 1e-4f) {
+        return;
+    }
+    min_f0_hz_ = new_min;
+    max_f0_hz_ = new_max;
+
+    const float pitch_hp_fc = (min_f0_hz_ < 74.0f) ? clampf(0.75f * min_f0_hz_, 18.0f, 65.0f) : 65.0f;
+    const float pitch_lp_fc = (max_f0_hz_ > 801.0f) ? clampf(max_f0_hz_ * 1.15f, 750.0f, 0.42f * sample_rate_) : 750.0f;
+    const float kp = std::tan(kPi * clampf(pitch_hp_fc, 10.0f, 0.45f * sample_rate_) / sample_rate_);
+    const float denom_p = 1.0f + kp;
+    pitch_hpf_b0_ = 1.0f / denom_p;
+    pitch_hpf_b1_ = -pitch_hpf_b0_;
+    pitch_hpf_a1_ = (kp - 1.0f) / denom_p;
+    design_lpf(pitch_lp_fc, sample_rate_, pitch_lpf_.b0, pitch_lpf_.b1, pitch_lpf_.b2, pitch_lpf_.a1, pitch_lpf_.a2);
+
+    tau_min_ = std::max(2, static_cast<int>(std::floor(sample_rate_ / max_f0_hz_)));
+    const int max_allowed_tau = std::min(static_cast<int>(kMaxTau), static_cast<int>(kRingCapacity) - window_size_ - 2);
+    tau_max_ = static_cast<int>(clampf(static_cast<float>(std::floor(sample_rate_ / min_f0_hz_)),
+                                       static_cast<float>(tau_min_ + 2),
+                                       static_cast<float>(max_allowed_tau)));
+}
+
 void TonalTracker::reset() noexcept {
     dc_x1_ = 0.0f;
     dc_y1_ = 0.0f;
@@ -144,8 +161,10 @@ void TonalTracker::reset() noexcept {
     breath_hpf_.reset_state();
     for (size_t i = 0; i < 3; ++i) {
         f1_bands_[i].reset_state();
-        f2_bands_[i].reset_state();
         f1_energy_[i] = 0.0f;
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        f2_bands_[i].reset_state();
         f2_energy_[i] = 0.0f;
     }
 
@@ -378,7 +397,7 @@ void TonalTracker::run_cmndf_hop() noexcept {
             marginal_samples_ = 0;
         }
     } else {
-        if (d_prime_min_ > 0.30f || in_band_exit) {
+        if (d_prime_min_ > voicing_d_prime_exit_ || in_band_exit) {
             voiced_ = false;
             marginal_samples_ = 0;
             voiced_age_samples_ = 0;
@@ -475,10 +494,12 @@ TonalFeatures TonalTracker::process_sample(float x, bool suppress_tonal) noexcep
 
     for (size_t i = 0; i < 3; ++i) {
         const float y1 = f1_bands_[i].process(x_pe);
-        const float y2 = f2_bands_[i].process(x_pe);
         f1_energy_[i] += alpha_formant_ * (y1 * y1 - f1_energy_[i]);
-        f2_energy_[i] += alpha_formant_ * (y2 * y2 - f2_energy_[i]);
         flush_denormal(f1_energy_[i]);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        const float y2 = f2_bands_[i].process(x_pe);
+        f2_energy_[i] += alpha_formant_ * (y2 * y2 - f2_energy_[i]);
         flush_denormal(f2_energy_[i]);
     }
     ++formant_hop_counter_;
@@ -490,8 +511,10 @@ TonalFeatures TonalTracker::process_sample(float x, bool suppress_tonal) noexcep
         float log_sum_2 = 0.0f;
         for (size_t i = 0; i < 3; ++i) {
             sum_e1 += f1_energy_[i];
-            sum_e2 += f2_energy_[i];
             log_sum_1 += f1_energy_[i] * kLogF1Centers[i];
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            sum_e2 += f2_energy_[i];
             log_sum_2 += f2_energy_[i] * kLogF2Centers[i];
         }
         if (sum_e1 > 1e-9f) {
@@ -500,7 +523,7 @@ TonalFeatures TonalTracker::process_sample(float x, bool suppress_tonal) noexcep
             flush_denormal(f1_hz_);
         }
         if (sum_e2 > 1e-9f) {
-            const float f2_raw = clampf(std::exp(log_sum_2 / sum_e2), 850.0f, 2400.0f);
+            const float f2_raw = clampf(std::exp(log_sum_2 / sum_e2), 650.0f, 3000.0f);
             f2_hz_ += alpha_formant_hop_ * (f2_raw - f2_hz_);
             flush_denormal(f2_hz_);
         }
@@ -571,7 +594,7 @@ TonalFeatures TonalTracker::process_sample(float x, bool suppress_tonal) noexcep
     out.noisiness = noisiness_;
     out.accent = clampf(accent_, 0.0f, 1.0f);
     out.f1_hz = clampf(f1_hz_, 260.0f, 850.0f);
-    out.f2_hz = clampf(f2_hz_, 850.0f, 2400.0f);
+    out.f2_hz = clampf(f2_hz_, 650.0f, 3000.0f);
     return out;
 }
 

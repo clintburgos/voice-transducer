@@ -27,7 +27,12 @@ Every module owns a single responsibility and strictly disjoint public boundary:
 | CoreAudio Registry | `src/audio/device_registry.hpp`, `src/audio/device_registry.cpp` | Enumerates CoreAudio devices with strict ambiguity checking, JSON formatting, sample rates, Bluetooth flags, and built-in speaker safety flags. |
 | CoreMIDI I/O | `src/audio/midi_io.hpp`, `src/audio/midi_io.cpp` | Sends drum/tonal MIDI notes, pitch bend, and CC events and receives CC control messages off the audio thread. |
 | AUHAL Stream Engine | `src/audio/auhal_engine.hpp`, `src/audio/auhal_engine.cpp` | Drives CoreAudio input (`--in-ch`) and dual output AudioUnits with drift-locked resampling, stem routing, hot-plug listeners, and lock-free telemetry/MIDI/recording rings. |
-| Standalone CLI | `src/main.cpp` | Parses routing/DSP/MIDI/offline flags, manages profiles, setup diagnostics, hot-plug recovery, live opt-in meter/hotkeys, and exit telemetry. |
+| Standalone CLI | `src/main.cpp` | Parses routing/DSP/MIDI/offline flags, manages profiles, setup diagnostics, calibration, hot-plug recovery, live opt-in meter/hotkeys, and exit telemetry. |
+| Portable Offline CLI | `src/offline_main.cpp` | Zero-OS-dependency WAV/stem renderer and uniform-hop feature CSV exporter (`vt-offline`) for Linux, Windows, and macOS. |
+| Native macOS App | `src/app/vt_host_shim.{h,cpp}`, `src/app/VoiceTransducerApp.swift`, `packaging/macos/build_app.sh` | Native SwiftUI macOS app owning microphone TCC directly with device/channel pickers, presets, AirPods guard, vowel map, and WAV recording. |
+| AudioUnit v2 Plugin | `src/au/vt_au_plugin.cpp`, `packaging/macos/build_au.sh` | Zero-dependency macOS `aufx/VTrd/ClBu` AudioUnit v2 effect plugin wrapping `libdsp` for Logic Pro, MainStage, GarageBand, and Ableton Live. |
+| Windows WASAPI Host | `src/platform/windows_wasapi_main.cpp` | Minimal zero-dependency Windows shared-mode WASAPI live host built in CI on `windows-latest`. |
+| Embedding Examples | `examples/c_api_embed.c`, `examples/jack_host.c` | Runnable C ABI v2 and Linux PipeWire/JACK2 host examples wrapping `libdsp.a`. |
 | Verification Suite | `tests/*` | Verifies causal prefix invariance, `<15 ms` latency, dual-path tracking, safety bounds, extended pitch/modes/stems/WAV/C-ABI, resampling, and CLI contracts. |
 
 ## Signal Flow

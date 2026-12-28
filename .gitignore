@@ -2,6 +2,7 @@
 /build-cmake/
 /dist/
 /voice-transducer
+/vt-offline
 *.o
 *.d
 *.a

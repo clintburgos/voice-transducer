@@ -236,6 +236,9 @@ std::vector<AudioDeviceInfo> enumerate_devices() {
         info.is_built_in_speakers = (info.output_channels > 0 &&
                                      info.transport_type == kAudioDeviceTransportTypeBuiltIn &&
                                      lower_name.find("speaker") != std::string::npos);
+        info.is_built_in_mic = (info.input_channels > 0 &&
+                                info.transport_type == kAudioDeviceTransportTypeBuiltIn &&
+                                lower_name.find("microphone") != std::string::npos);
         result.push_back(std::move(info));
     }
 
@@ -245,7 +248,8 @@ std::vector<AudioDeviceInfo> enumerate_devices() {
 DeviceResolveResult resolve_device_checked(const std::vector<AudioDeviceInfo>& devices,
                                            const std::string& query,
                                            bool require_input,
-                                           bool require_output) {
+                                           bool require_output,
+                                           bool exact_only) {
     DeviceResolveResult res{};
     std::vector<const AudioDeviceInfo*> candidates;
     candidates.reserve(devices.size());
@@ -319,6 +323,10 @@ DeviceResolveResult resolve_device_checked(const std::vector<AudioDeviceInfo>& d
             res.device = *c;
             return res;
         }
+    }
+
+    if (exact_only) {
+        return res;
     }
 
     for (const auto* c : candidates) {

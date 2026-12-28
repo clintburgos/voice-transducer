@@ -114,7 +114,8 @@ bool MidiIo::start_output(const std::string& target, std::string& err_msg) {
     return true;
 }
 
-bool MidiIo::start_input(const std::string& source_query, CcCallback on_cc, std::string& err_msg) {
+bool MidiIo::start_input(const std::string& source_query, CcCallback on_cc, std::string& err_msg,
+                         ProgramCallback on_program) {
     if (client_ == 0) {
         if (MIDIClientCreate(CFSTR("voice-transducer"), nullptr, nullptr, &client_) != noErr) {
             err_msg = "Failed to create CoreMIDI client";
@@ -122,6 +123,7 @@ bool MidiIo::start_input(const std::string& source_query, CcCallback on_cc, std:
         }
     }
     on_cc_ = std::move(on_cc);
+    on_program_ = std::move(on_program);
     if (MIDIInputPortCreate(client_, CFSTR("vt-in"), &MidiIo::read_proc, this, &in_port_) != noErr) {
         err_msg = "Failed to create CoreMIDI input port";
         return false;
@@ -169,6 +171,7 @@ void MidiIo::stop() {
     dest_ = 0;
     use_virtual_ = false;
     on_cc_ = nullptr;
+    on_program_ = nullptr;
 }
 
 void MidiIo::send(const MidiEvent& ev) {
@@ -209,16 +212,20 @@ void MidiIo::send_batch(const MidiEvent* events, size_t count) {
 
 void MidiIo::read_proc(const MIDIPacketList* pktlist, void* read_proc_ref_con, void* /*src_conn_ref_con*/) {
     auto* self = static_cast<MidiIo*>(read_proc_ref_con);
-    if (self == nullptr || !self->on_cc_ || pktlist == nullptr) {
+    if (self == nullptr || pktlist == nullptr) {
         return;
     }
     const MIDIPacket* pkt = &pktlist->packet[0];
     for (UInt32 i = 0; i < pktlist->numPackets; ++i) {
-        if (pkt->length >= 3 && (pkt->data[0] & 0xF0u) == 0xB0u) {
+        if (pkt->length >= 3 && (pkt->data[0] & 0xF0u) == 0xB0u && self->on_cc_) {
             const uint8_t ch = static_cast<uint8_t>(pkt->data[0] & 0x0Fu);
             const uint8_t cc = static_cast<uint8_t>(pkt->data[1] & 0x7Fu);
             const uint8_t val = static_cast<uint8_t>(pkt->data[2] & 0x7Fu);
             self->on_cc_(ch, cc, val);
+        } else if (pkt->length >= 2 && (pkt->data[0] & 0xF0u) == 0xC0u && self->on_program_) {
+            const uint8_t ch = static_cast<uint8_t>(pkt->data[0] & 0x0Fu);
+            const uint8_t prog = static_cast<uint8_t>(pkt->data[1] & 0x7Fu);
+            self->on_program_(ch, prog);
         }
         pkt = MIDIPacketNext(pkt);
     }

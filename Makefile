@@ -1,15 +1,24 @@
-# Compiles the pure C++20 DSP static library, standalone voice-transducer binary, and deterministic/CoreAudio test executables.
+# Compiles the pure C++20 DSP static library, portable vt-offline CLI, macOS voice-transducer binary, and verification tests.
 
 CXX ?= clang++
+CC ?= cc
 PREFIX ?= /usr/local
 CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror -MMD -MP -Isrc
 DSP_CXXFLAGS := $(CXXFLAGS) -fPIC
 FRAMEWORKS := -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreFoundation -framework CoreMIDI
 
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  C_STDLIB := -lc++ -lm
+else
+  C_STDLIB := -lstdc++ -lm
+endif
+
 BUILD_DIR := build
 DSP_BUILD := $(BUILD_DIR)/dsp
 AUDIO_BUILD := $(BUILD_DIR)/audio
 TEST_BUILD := $(BUILD_DIR)/tests
+ASAN_BUILD := $(BUILD_DIR)/asan
 
 DSP_SRCS := \
 	src/dsp/percussion_tracker.cpp \
@@ -31,6 +40,7 @@ AUDIO_SRCS := \
 
 AUDIO_OBJS := $(patsubst src/audio/%.cpp,$(AUDIO_BUILD)/%.o,$(AUDIO_SRCS))
 MAIN_OBJ := $(BUILD_DIR)/main.o
+OFFLINE_OBJ := $(BUILD_DIR)/offline_main.o
 
 PURE_DSP_TESTS := \
 	$(TEST_BUILD)/test_causality_and_latency \
@@ -45,12 +55,12 @@ AUDIO_TESTS := \
 
 ALL_TESTS := $(PURE_DSP_TESTS) $(AUDIO_TESTS)
 
-DEPS := $(DSP_OBJS:.o=.d) $(AUDIO_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) \
+DEPS := $(DSP_OBJS:.o=.d) $(AUDIO_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(OFFLINE_OBJ:.o=.d) \
 	$(addsuffix .d,$(ALL_TESTS))
 
-.PHONY: all libdsp.a test test-dsp install uninstall clean
+.PHONY: all libdsp.a vt-offline c-example test test-dsp asan install install-dsp uninstall clean
 
-all: voice-transducer
+all: voice-transducer vt-offline c-example
 
 libdsp.a: $(LIBDSP)
 
@@ -70,8 +80,21 @@ $(MAIN_OBJ): src/main.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(OFFLINE_OBJ): src/offline_main.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+vt-offline: $(OFFLINE_OBJ) $(LIBDSP)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 voice-transducer: $(MAIN_OBJ) $(AUDIO_OBJS) $(LIBDSP)
 	$(CXX) $(CXXFLAGS) $^ $(FRAMEWORKS) -o $@
+
+c-example: $(BUILD_DIR)/c_api_embed
+
+$(BUILD_DIR)/c_api_embed: examples/c_api_embed.c $(LIBDSP)
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -Wextra -Werror -Isrc $< $(LIBDSP) $(C_STDLIB) -o $@
 
 $(PURE_DSP_TESTS): $(TEST_BUILD)/%: tests/%.cpp $(LIBDSP)
 	@mkdir -p $(dir $@)
@@ -81,31 +104,55 @@ $(TEST_BUILD)/test_streaming_and_cli: tests/test_streaming_and_cli.cpp $(AUDIO_B
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< $(AUDIO_BUILD)/device_registry.o $(LIBDSP) $(FRAMEWORKS) -o $@
 
-test-dsp: $(PURE_DSP_TESTS)
+test-dsp: $(PURE_DSP_TESTS) vt-offline $(BUILD_DIR)/c_api_embed
 	@set -e; \
 	for t in $(PURE_DSP_TESTS); do \
 		echo "=== $$t ==="; \
 		$$t; \
-	done
+	done; \
+	echo "=== $(BUILD_DIR)/c_api_embed ==="; \
+	$(BUILD_DIR)/c_api_embed
 
-test: voice-transducer $(ALL_TESTS)
+test: voice-transducer vt-offline $(BUILD_DIR)/c_api_embed $(ALL_TESTS)
 	@set -e; \
 	for t in $(ALL_TESTS); do \
 		echo "=== $$t ==="; \
 		$$t; \
-	done
+	done; \
+	echo "=== $(BUILD_DIR)/c_api_embed ==="; \
+	$(BUILD_DIR)/c_api_embed
 
-install: voice-transducer $(LIBDSP)
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/include/voice_transducer/dsp
-	install -m 755 voice-transducer $(DESTDIR)$(PREFIX)/bin/voice-transducer
+asan:
+	@mkdir -p $(ASAN_BUILD)
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Isrc \
+		$(DSP_SRCS) tests/test_features_and_c_api.cpp -o $(ASAN_BUILD)/test_features_asan
+	$(ASAN_BUILD)/test_features_asan
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Isrc \
+		$(DSP_SRCS) tests/test_safety_and_bounds.cpp -o $(ASAN_BUILD)/test_safety_asan
+	$(ASAN_BUILD)/test_safety_asan
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Isrc \
+		$(DSP_SRCS) tests/test_challenger_regressions.cpp -o $(ASAN_BUILD)/test_regressions_asan
+	$(ASAN_BUILD)/test_regressions_asan
+
+install-dsp: $(LIBDSP) vt-offline
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/lib/pkgconfig $(DESTDIR)$(PREFIX)/include/voice_transducer/dsp
+	install -m 755 vt-offline $(DESTDIR)$(PREFIX)/bin/vt-offline
 	install -m 644 $(LIBDSP) $(DESTDIR)$(PREFIX)/lib/libdsp.a
 	install -m 644 src/dsp/*.h src/dsp/*.hpp $(DESTDIR)$(PREFIX)/include/voice_transducer/dsp/
+	sed -e "s|@CMAKE_INSTALL_PREFIX@|$(PREFIX)|g" \
+	    -e "s|@PROJECT_VERSION@|0.3.0|g" \
+	    -e "s|@VT_PC_STDLIB@|$(firstword $(C_STDLIB))|g" \
+	    packaging/cmake/voice-transducer.pc.in > $(DESTDIR)$(PREFIX)/lib/pkgconfig/voice-transducer.pc
+
+install: voice-transducer install-dsp
+	install -m 755 voice-transducer $(DESTDIR)$(PREFIX)/bin/voice-transducer
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/voice-transducer $(DESTDIR)$(PREFIX)/lib/libdsp.a
+	rm -f $(DESTDIR)$(PREFIX)/bin/voice-transducer $(DESTDIR)$(PREFIX)/bin/vt-offline \
+	      $(DESTDIR)$(PREFIX)/lib/libdsp.a $(DESTDIR)$(PREFIX)/lib/pkgconfig/voice-transducer.pc
 	rm -rf $(DESTDIR)$(PREFIX)/include/voice_transducer
 
 clean:
-	rm -rf $(BUILD_DIR) voice-transducer
+	rm -rf $(BUILD_DIR) voice-transducer vt-offline
 
 -include $(DEPS)

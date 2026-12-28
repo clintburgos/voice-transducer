@@ -11,6 +11,7 @@ public:
 
     void reset() noexcept;
     void reset_metrics() noexcept;
+    void set_output_trim(float trim_lin) noexcept;
 
     StereoSample process_sample(StereoSample perc,
                                 StereoSample tonal,
@@ -18,6 +19,7 @@ public:
                                 float dry_mix = 0.0f) noexcept;
 
     const SafetyMetrics& metrics() const noexcept { return metrics_; }
+    float last_gr_db() const noexcept { return last_gr_db_; }
 
 private:
     struct ChannelDcState {
@@ -30,6 +32,8 @@ private:
     ChannelDcState dc_l_{};
     ChannelDcState dc_r_{};
     SafetyMetrics metrics_{};
+    float output_trim_ = 1.0f;
+    float last_gr_db_ = 0.0f;
 };
 
 }  // namespace vt

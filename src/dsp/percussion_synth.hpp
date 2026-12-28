@@ -17,6 +17,11 @@ public:
                    float snare_freq_hz = 185.0f,
                    float snare_decay_ms = 75.0f,
                    float hat_decay_ms = 38.0f) noexcept;
+    void set_tuning(float kick_freq_hz,
+                    float kick_decay_ms,
+                    float snare_freq_hz,
+                    float snare_decay_ms,
+                    float hat_decay_ms) noexcept;
     void reset() noexcept;
     void trigger(const PercussionFeatures& feat) noexcept;
     StereoSample process_sample() noexcept;

@@ -11,8 +11,14 @@ public:
 
     void configure(float sample_rate,
                    float wind_hpf_hz = 5.0f,
-                   float thresh_scale = 1.0f) noexcept;
+                   float thresh_scale = 1.0f,
+                   float kick_thresh_scale = 1.0f,
+                   float snare_thresh_scale = 1.0f,
+                   float hat_thresh_scale = 1.0f,
+                   float cooldown_ms = 35.0f) noexcept;
     void set_thresh_scale(float thresh_scale) noexcept;
+    void set_band_thresh_scales(float kick_scale, float snare_scale, float hat_scale) noexcept;
+    void set_cooldown_ms(float cooldown_ms) noexcept;
     void reset() noexcept;
     PercussionFeatures process_sample(float x) noexcept;
 
@@ -53,6 +59,10 @@ private:
     float sample_rate_ = kDefaultSampleRate;
     float wind_hpf_hz_ = 5.0f;
     float thresh_scale_ = 1.0f;
+    float kick_thresh_scale_ = 1.0f;
+    float snare_thresh_scale_ = 1.0f;
+    float hat_thresh_scale_ = 1.0f;
+    float cooldown_ms_ = 35.0f;
 
     // 1st-order 5 Hz causal DC high-pass filter.
     float dc_b0_ = 1.0f;

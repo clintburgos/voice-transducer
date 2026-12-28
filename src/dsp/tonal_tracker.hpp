@@ -16,8 +16,11 @@ public:
                    float max_f0_hz = 800.0f,
                    float enter_db = -50.0f,
                    float exit_db = -54.0f,
-                   float wind_hpf_hz = 5.0f) noexcept;
+                   float wind_hpf_hz = 5.0f,
+                   float voicing_d_prime_exit = 0.30f) noexcept;
     void set_thresholds_db(float enter_db, float exit_db) noexcept;
+    void set_voicing_d_prime_exit(float d_prime_exit) noexcept;
+    void set_f0_range(float min_f0_hz, float max_f0_hz) noexcept;
     void reset() noexcept;
     TonalFeatures process_sample(float x, bool suppress_tonal) noexcept;
 
@@ -65,6 +68,7 @@ private:
     float min_f0_hz_ = 75.0f;
     float max_f0_hz_ = 800.0f;
     float wind_hpf_hz_ = 5.0f;
+    float voicing_d_prime_exit_ = 0.30f;
 
     // 1st-order 5 Hz DC HPF for broadband RMS & formant pre-emphasis input.
     float dc_b0_ = 1.0f;
@@ -84,12 +88,12 @@ private:
     // High-band energy filter (>2500 Hz) for breathiness blend.
     Biquad breath_hpf_{};
 
-    // Pre-emphasis and 3+3 formant subband biquads (F1: 320, 520, 760 Hz; F2: 950, 1450, 2150 Hz).
+    // Pre-emphasis and 3+4 formant subband biquads (F1: 320, 520, 760 Hz; F2: 900, 1450, 2150, 2750 Hz).
     float preemph_x1_ = 0.0f;
     std::array<Biquad, 3> f1_bands_{};
-    std::array<Biquad, 3> f2_bands_{};
+    std::array<Biquad, 4> f2_bands_{};
     std::array<float, 3> f1_energy_{};
-    std::array<float, 3> f2_energy_{};
+    std::array<float, 4> f2_energy_{};
 
     // Mirrored causal ring buffer for contiguous zero-allocation CMNDF slices.
     std::array<float, 2 * kRingCapacity> bp_ring_{};
