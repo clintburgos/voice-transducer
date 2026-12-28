@@ -63,23 +63,34 @@ TonalTracker::TonalTracker() noexcept {
     configure(kDefaultSampleRate);
 }
 
-void TonalTracker::configure(float sample_rate) noexcept {
+void TonalTracker::configure(float sample_rate,
+                             float min_f0_hz,
+                             float max_f0_hz,
+                             float enter_db,
+                             float exit_db,
+                             float wind_hpf_hz) noexcept {
     sample_rate_ = clampf(sample_rate, kMinSampleRate, kMaxSampleRate);
+    min_f0_hz_ = std::isfinite(min_f0_hz) ? clampf(min_f0_hz, 30.0f, 200.0f) : 75.0f;
+    max_f0_hz_ = std::isfinite(max_f0_hz) ? clampf(max_f0_hz, std::max(200.0f, min_f0_hz_ + 50.0f), 2000.0f) : 800.0f;
+    wind_hpf_hz_ = std::isfinite(wind_hpf_hz) ? clampf(wind_hpf_hz, 5.0f, 300.0f) : 5.0f;
 
-    // 5 Hz 1st-order DC HPF.
-    const float k = std::tan(kPi * 5.0f / sample_rate_);
+    // 1st-order DC/wind HPF.
+    const float k = std::tan(kPi * wind_hpf_hz_ / sample_rate_);
     const float denom = 1.0f + k;
     dc_b0_ = 1.0f / denom;
     dc_b1_ = -dc_b0_;
     dc_a1_ = (k - 1.0f) / denom;
 
-    // Pitch bandpass: 1st-order 65 Hz HPF (low group-delay distortion at 80 Hz) + 2nd-order Butterworth 750 Hz LPF.
-    const float kp = std::tan(kPi * clampf(65.0f, 10.0f, 0.45f * sample_rate_) / sample_rate_);
+    // Pitch bandpass: 1st-order HPF (65 Hz default, lowered when min_f0_hz_ < 75 Hz) +
+    // 2nd-order Butterworth LPF (750 Hz default, raised when max_f0_hz_ > 800 Hz).
+    const float pitch_hp_fc = (min_f0_hz_ < 74.0f) ? clampf(0.75f * min_f0_hz_, 18.0f, 65.0f) : 65.0f;
+    const float pitch_lp_fc = (max_f0_hz_ > 801.0f) ? clampf(max_f0_hz_ * 1.15f, 750.0f, 0.42f * sample_rate_) : 750.0f;
+    const float kp = std::tan(kPi * clampf(pitch_hp_fc, 10.0f, 0.45f * sample_rate_) / sample_rate_);
     const float denom_p = 1.0f + kp;
     pitch_hpf_b0_ = 1.0f / denom_p;
     pitch_hpf_b1_ = -pitch_hpf_b0_;
     pitch_hpf_a1_ = (kp - 1.0f) / denom_p;
-    design_lpf(750.0f, sample_rate_, pitch_lpf_.b0, pitch_lpf_.b1, pitch_lpf_.b2, pitch_lpf_.a1, pitch_lpf_.a2);
+    design_lpf(pitch_lp_fc, sample_rate_, pitch_lpf_.b0, pitch_lpf_.b1, pitch_lpf_.b2, pitch_lpf_.a1, pitch_lpf_.a2);
 
     // High-band energy HPF (> 2500 Hz) for breathiness.
     design_hpf(2500.0f, sample_rate_, breath_hpf_.b0, breath_hpf_.b1, breath_hpf_.b2, breath_hpf_.a1, breath_hpf_.a2);
@@ -92,9 +103,9 @@ void TonalTracker::configure(float sample_rate) noexcept {
 
     window_size_ = std::max(16, static_cast<int>(std::lround(sample_rate_ * 0.003333f)));
     hop_size_ = std::max(1, static_cast<int>(std::lround(sample_rate_ * 0.0005f)));
-    tau_min_ = std::max(2, static_cast<int>(std::floor(sample_rate_ / 800.0f)));
+    tau_min_ = std::max(2, static_cast<int>(std::floor(sample_rate_ / max_f0_hz_)));
     const int max_allowed_tau = std::min(static_cast<int>(kMaxTau), static_cast<int>(kRingCapacity) - window_size_ - 2);
-    tau_max_ = clampf(static_cast<float>(std::floor(sample_rate_ / 75.0f)),
+    tau_max_ = clampf(static_cast<float>(std::floor(sample_rate_ / min_f0_hz_)),
                       static_cast<float>(tau_min_ + 2),
                       static_cast<float>(max_allowed_tau));
     marginal_threshold_samples_ = std::max(hop_size_, static_cast<int>(std::lround(0.002f * sample_rate_)));
@@ -108,12 +119,18 @@ void TonalTracker::configure(float sample_rate) noexcept {
     alpha_formant_hop_ = 1.0f - std::pow(1.0f - alpha_formant_, static_cast<float>(hop_size_));
     alpha_accent_ = calc_ema_alpha(0.025f, sample_rate_);
 
-    enter_rms_thresh_ = db_to_lin(-50.0f);
-    exit_rms_thresh_ = db_to_lin(-54.0f);
-    snap_rms_thresh_ = db_to_lin(-45.0f);
+    set_thresholds_db(enter_db, exit_db);
     active_rms_thresh_ = db_to_lin(-72.0f);
 
     reset();
+}
+
+void TonalTracker::set_thresholds_db(float enter_db, float exit_db) noexcept {
+    const float ent = std::isfinite(enter_db) ? clampf(enter_db, -80.0f, -10.0f) : -50.0f;
+    const float ext = std::isfinite(exit_db) ? clampf(exit_db, -85.0f, ent - 1.0f) : (ent - 4.0f);
+    enter_rms_thresh_ = db_to_lin(ent);
+    exit_rms_thresh_ = db_to_lin(ext);
+    snap_rms_thresh_ = db_to_lin(std::min(-10.0f, ent + 5.0f));
 }
 
 void TonalTracker::reset() noexcept {
@@ -331,7 +348,9 @@ void TonalTracker::run_cmndf_hop() noexcept {
         }
     }
 
-    const float f0_est = clampf(sample_rate_ / std::max(1.0f, tau_interp), 65.0f, 1200.0f);
+    const float f0_lo = std::min(65.0f, min_f0_hz_ * 0.90f);
+    const float f0_hi = std::max(1200.0f, max_f0_hz_ * 1.15f);
+    const float f0_est = clampf(sample_rate_ / std::max(1.0f, tau_interp), f0_lo, f0_hi);
 
     // 4. Schmitt-trigger voicing hysteresis with in-band pitch energy & post-suppression tail guard.
     const bool in_band_enter = (env_ > enter_rms_thresh_) && (bp_rms_ > 0.20f * env_);
@@ -545,7 +564,9 @@ TonalFeatures TonalTracker::process_sample(float x, bool suppress_tonal) noexcep
     TonalFeatures out{};
     out.voiced = voiced_;
     out.new_onset = pending_new_onset_;
-    out.f0_hz = clampf(f0_hz_, 65.0f, 1200.0f);
+    const float out_f0_lo = std::min(65.0f, min_f0_hz_ * 0.90f);
+    const float out_f0_hi = std::max(1200.0f, max_f0_hz_ * 1.15f);
+    out.f0_hz = clampf(f0_hz_, out_f0_lo, out_f0_hi);
     out.env = env_;
     out.noisiness = noisiness_;
     out.accent = clampf(accent_, 0.0f, 1.0f);

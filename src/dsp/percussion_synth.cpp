@@ -86,21 +86,31 @@ PercussionSynth::PercussionSynth() noexcept {
     configure(kDefaultSampleRate);
 }
 
-void PercussionSynth::configure(float sample_rate) noexcept {
+void PercussionSynth::configure(float sample_rate,
+                                float kick_freq_hz,
+                                float kick_decay_ms,
+                                float snare_freq_hz,
+                                float snare_decay_ms,
+                                float hat_decay_ms) noexcept {
     sample_rate_ = std::isfinite(sample_rate) ? clampf(sample_rate, kMinSampleRate, kMaxSampleRate) : kDefaultSampleRate;
     ramp_samples_ = std::max(1, static_cast<int>(std::lround(0.00075f * sample_rate_)));
+    kick_base_freq_ = std::isfinite(kick_freq_hz) ? clampf(kick_freq_hz, 25.0f, 120.0f) : 48.0f;
+    snare_base_freq_ = std::isfinite(snare_freq_hz) ? clampf(snare_freq_hz, 100.0f, 400.0f) : 185.0f;
+    const float k_dec_s = std::isfinite(kick_decay_ms) ? clampf(kick_decay_ms * 0.001f, 0.030f, 0.600f) : 0.140f;
+    const float s_dec_s = std::isfinite(snare_decay_ms) ? clampf(snare_decay_ms * 0.001f, 0.020f, 0.400f) : 0.075f;
+    hat_base_decay_s_ = std::isfinite(hat_decay_ms) ? clampf(hat_decay_ms * 0.001f, 0.010f, 0.200f) : 0.038f;
 
-    // Kick coefficients: tau_p = 18 ms, tau_a = 140 ms, 2 ms bandpassed click (~1.8 kHz).
+    // Kick coefficients: tau_p = 18 ms, tau_a = k_dec_s (default 140 ms), 2 ms bandpassed click (~1.8 kHz).
     kick_pitch_decay_ = exp_decay(0.018f, sample_rate_);
-    kick_amp_decay_ = exp_decay(0.140f, sample_rate_);
+    kick_amp_decay_ = exp_decay(k_dec_s, sample_rate_);
     kick_click_decay_ = exp_decay(0.002f, sample_rate_);
     design_bpf_q(1800.0f, 1.4f, sample_rate_,
                  kick_click_bpf_.b0, kick_click_bpf_.b1, kick_click_bpf_.b2,
                  kick_click_bpf_.a1, kick_click_bpf_.a2);
 
-    // Snare coefficients: body tau = 42 ms, noise 1.2-7 kHz tau = 75 ms.
-    snare_body_decay_ = exp_decay(0.042f, sample_rate_);
-    snare_noise_decay_ = exp_decay(0.075f, sample_rate_);
+    // Snare coefficients: body tau = 42 ms, noise 1.2-7 kHz tau = s_dec_s (default 75 ms).
+    snare_body_decay_ = exp_decay(std::max(0.015f, s_dec_s * 0.56f), sample_rate_);
+    snare_noise_decay_ = exp_decay(s_dec_s, sample_rate_);
     design_hpf(1200.0f, sample_rate_,
                snare_noise_hpf_.b0, snare_noise_hpf_.b1, snare_noise_hpf_.b2,
                snare_noise_hpf_.a1, snare_noise_hpf_.a2);
@@ -116,7 +126,7 @@ void PercussionSynth::configure(float sample_rate) noexcept {
     design_hpf(6000.0f, sample_rate_,
                hat_hpf_.b0, hat_hpf_.b1, hat_hpf_.b2,
                hat_hpf_.a1, hat_hpf_.a2);
-    hat_decay_ = exp_decay(0.038f, sample_rate_);
+    hat_decay_ = exp_decay(hat_base_decay_s_, sample_rate_);
 
     reset();
 }
@@ -151,9 +161,13 @@ void PercussionSynth::reset() noexcept {
     hat_env_ = 0.0f;
     hat_vel_ = 0.0f;
     hat_noisiness_ = 0.5f;
-    hat_decay_ = exp_decay(0.038f, sample_rate_);
+    hat_decay_ = exp_decay(hat_base_decay_s_, sample_rate_);
     hat_hpf_.reset_state();
     hat_ramp_.reset();
+
+    last_kick_ = StereoSample{};
+    last_snare_ = StereoSample{};
+    last_hat_ = StereoSample{};
 }
 
 void PercussionSynth::trigger(const PercussionFeatures& feat) noexcept {
@@ -193,7 +207,8 @@ void PercussionSynth::trigger(const PercussionFeatures& feat) noexcept {
             hat_env_ = 1.0f;
             hat_vel_ = vel;
             hat_noisiness_ = noisiness;
-            const float tau = 0.028f + 0.027f * clampf(0.55f * noisiness + 0.45f * vel, 0.0f, 1.0f);
+            const float scale = hat_base_decay_s_ / 0.038f;
+            const float tau = clampf((0.028f + 0.027f * clampf(0.55f * noisiness + 0.45f * vel, 0.0f, 1.0f)) * scale, 0.008f, 0.300f);
             hat_decay_ = exp_decay(tau, sample_rate_);
             hat_ramp_.start(ramp_samples_);
             break;
@@ -204,12 +219,13 @@ void PercussionSynth::trigger(const PercussionFeatures& feat) noexcept {
 }
 
 StereoSample PercussionSynth::process_sample() noexcept {
-    float out_l = 0.0f;
-    float out_r = 0.0f;
+    last_kick_ = StereoSample{};
+    last_snare_ = StereoSample{};
+    last_hat_ = StereoSample{};
 
-    // 1. Kick voice: decaying sine (155 -> 48 Hz) + 2 ms bandpassed click + tanh drive.
+    // 1. Kick voice: decaying sine (base+107 -> base Hz) + 2 ms bandpassed click + tanh drive.
     if (kick_active_) {
-        const float freq = clampf(48.0f + 107.0f * kick_pitch_env_, 20.0f, 0.42f * sample_rate_);
+        const float freq = clampf(kick_base_freq_ + 107.0f * kick_pitch_env_, 20.0f, 0.42f * sample_rate_);
         kick_phase_ += freq / sample_rate_;
         if (kick_phase_ >= 1.0f) {
             kick_phase_ -= 1.0f;
@@ -223,9 +239,7 @@ StereoSample PercussionSynth::process_sample() noexcept {
         const float driven = std::tanh(drive * (body + 0.45f * click)) * (0.68f * kick_vel_);
         const float side = 0.06f * click * kick_vel_;
 
-        const StereoSample k_sample = kick_ramp_.apply(StereoSample{driven + side, driven - side});
-        out_l += k_sample.l;
-        out_r += k_sample.r;
+        last_kick_ = kick_ramp_.apply(StereoSample{driven + side, driven - side});
 
         kick_pitch_env_ *= kick_pitch_decay_;
         kick_amp_env_ *= kick_amp_decay_;
@@ -241,10 +255,10 @@ StereoSample PercussionSynth::process_sample() noexcept {
         }
     }
 
-    // 2. Snare voice: dual-sine body (185 Hz + 330 Hz, tau = 42 ms) + 1.2-7 kHz noise (tau = 75 ms).
+    // 2. Snare voice: dual-sine body (base + 1.78*base) + 1.2-7 kHz noise.
     if (snare_active_) {
-        const float dt1 = clampf(185.0f / sample_rate_, 0.0f, 0.42f);
-        const float dt2 = clampf(330.0f / sample_rate_, 0.0f, 0.42f);
+        const float dt1 = clampf(snare_base_freq_ / sample_rate_, 0.0f, 0.42f);
+        const float dt2 = clampf((snare_base_freq_ * (330.0f / 185.0f)) / sample_rate_, 0.0f, 0.42f);
         snare_phase1_ += dt1;
         snare_phase2_ += dt2;
         if (snare_phase1_ >= 1.0f) {
@@ -266,9 +280,7 @@ StereoSample PercussionSynth::process_sample() noexcept {
         // Subtle mono-compatible stereo spread using 1-sample bandpassed difference.
         const float side = 0.08f * (bp_noise - prev_bp_noise) * noise_gain * snare_vel_;
 
-        const StereoSample s_sample = snare_ramp_.apply(StereoSample{center + side, center - side});
-        out_l += s_sample.l;
-        out_r += s_sample.r;
+        last_snare_ = snare_ramp_.apply(StereoSample{center + side, center - side});
 
         snare_body_env_ *= snare_body_decay_;
         snare_noise_env_ *= snare_noise_decay_;
@@ -282,7 +294,7 @@ StereoSample PercussionSynth::process_sample() noexcept {
         }
     }
 
-    // 3. Hi-Hat voice: 6-oscillator PolyBLEP square cluster + > 6 kHz noise, tau = 28-55 ms.
+    // 3. Hi-Hat voice: 6-oscillator PolyBLEP square cluster + > 6 kHz noise.
     if (hat_active_) {
         float sq_sum = 0.0f;
         for (size_t i = 0; i < 6; ++i) {
@@ -303,9 +315,7 @@ StereoSample PercussionSynth::process_sample() noexcept {
         // Subtle mono-compatible stereo shimmer strictly above 6 kHz.
         const float side = 0.08f * (filtered - filtered_prev) * hat_env_ * hat_vel_;
 
-        const StereoSample h_sample = hat_ramp_.apply(StereoSample{center + side, center - side});
-        out_l += h_sample.l;
-        out_r += h_sample.r;
+        last_hat_ = hat_ramp_.apply(StereoSample{center + side, center - side});
 
         hat_env_ *= hat_decay_;
         flush_denormal(hat_env_);
@@ -317,7 +327,8 @@ StereoSample PercussionSynth::process_sample() noexcept {
         }
     }
 
-    return StereoSample{out_l, out_r};
+    return StereoSample{last_kick_.l + last_snare_.l + last_hat_.l,
+                        last_kick_.r + last_snare_.r + last_hat_.r};
 }
 
 }  // namespace vt

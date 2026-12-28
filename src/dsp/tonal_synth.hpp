@@ -9,7 +9,17 @@ class TonalSynth {
 public:
     TonalSynth() noexcept;
 
-    void configure(float sample_rate) noexcept;
+    void configure(float sample_rate,
+                   SynthVoice voice = SynthVoice::SawFormant,
+                   float formant_shift = 1.0f,
+                   float resonator_q_scale = 1.0f,
+                   float breath_gain = 1.0f,
+                   bool breath_bypass = false,
+                   float sub_level = 0.25f,
+                   float drone_hz = 0.0f,
+                   float drone_level = 0.0f) noexcept;
+    void set_sub_level(float sub_level) noexcept;
+    void set_drone(float drone_hz, float drone_level) noexcept;
     void reset() noexcept;
     StereoSample process_sample(const TonalFeatures& feat) noexcept;
 
@@ -82,11 +92,22 @@ private:
     };
 
     float sample_rate_ = kDefaultSampleRate;
+    SynthVoice voice_ = SynthVoice::SawFormant;
+    float formant_shift_ = 1.0f;
+    float q_scale_ = 1.0f;
+    float breath_gain_ = 1.0f;
+    bool breath_bypass_ = false;
+    float sub_level_ = 0.25f;
+    float drone_hz_ = 0.0f;
+    float drone_level_ = 0.0f;
     uint32_t rng_state_ = 0x4F1BBCDCu;
 
     float phase_ = 0.0f;
     float sub_phase_ = 0.0f;
+    float drone_phase_ = 0.0f;
+    float drone_fifth_phase_ = 0.0f;
     float amp_env_ = 0.0f;
+    float unvoiced_env_ = 0.0f;
     float alpha_attack_ = 0.0f;
     float alpha_release_ = 0.0f;
 

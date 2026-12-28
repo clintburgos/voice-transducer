@@ -9,7 +9,10 @@ class PercussionTracker {
 public:
     PercussionTracker() noexcept;
 
-    void configure(float sample_rate) noexcept;
+    void configure(float sample_rate,
+                   float wind_hpf_hz = 5.0f,
+                   float thresh_scale = 1.0f) noexcept;
+    void set_thresh_scale(float thresh_scale) noexcept;
     void reset() noexcept;
     PercussionFeatures process_sample(float x) noexcept;
 
@@ -48,6 +51,8 @@ private:
     };
 
     float sample_rate_ = kDefaultSampleRate;
+    float wind_hpf_hz_ = 5.0f;
+    float thresh_scale_ = 1.0f;
 
     // 1st-order 5 Hz causal DC high-pass filter.
     float dc_b0_ = 1.0f;

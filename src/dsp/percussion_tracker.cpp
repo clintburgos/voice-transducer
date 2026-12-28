@@ -61,11 +61,15 @@ PercussionTracker::PercussionTracker() noexcept {
     configure(kDefaultSampleRate);
 }
 
-void PercussionTracker::configure(float sample_rate) noexcept {
+void PercussionTracker::configure(float sample_rate,
+                                  float wind_hpf_hz,
+                                  float thresh_scale) noexcept {
     sample_rate_ = clampf(sample_rate, kMinSampleRate, kMaxSampleRate);
+    wind_hpf_hz_ = std::isfinite(wind_hpf_hz) ? clampf(wind_hpf_hz, 5.0f, 300.0f) : 5.0f;
+    set_thresh_scale(thresh_scale);
 
-    // Causal 1st-order 5 Hz DC HPF via bilinear transform.
-    const float k = std::tan(kPi * 5.0f / sample_rate_);
+    // Causal 1st-order DC/wind HPF via bilinear transform.
+    const float k = std::tan(kPi * wind_hpf_hz_ / sample_rate_);
     const float denom = 1.0f + k;
     dc_b0_ = 1.0f / denom;
     dc_b1_ = -dc_b0_;
@@ -92,6 +96,10 @@ void PercussionTracker::configure(float sample_rate) noexcept {
     max_suppress_samples_ = std::max(min_suppress_samples_, static_cast<int>(std::lround(0.090f * sample_rate_)));
 
     reset();
+}
+
+void PercussionTracker::set_thresh_scale(float thresh_scale) noexcept {
+    thresh_scale_ = std::isfinite(thresh_scale) ? clampf(thresh_scale, 0.1f, 4.0f) : 1.0f;
 }
 
 void PercussionTracker::reset() noexcept {
@@ -269,11 +277,12 @@ PercussionFeatures PercussionTracker::process_sample(float x) noexcept {
     }
 
     PercussionFeatures out{};
-    const bool bb_rising = (fast_rms > std::max(0.004f, 2.6f * slow_rms)) && (fast_rms > 1.35f * mid_rms);
-    const bool low_rising = (low_rms > std::max(0.004f, 2.6f * low_slow_rms)) && (low_rms > 1.35f * low_mid_rms);
+    const float s = thresh_scale_;
+    const bool bb_rising = (fast_rms > std::max(0.004f * s, 2.6f * slow_rms)) && (fast_rms > 1.35f * mid_rms);
+    const bool low_rising = (low_rms > std::max(0.004f * s, 2.6f * low_slow_rms)) && (low_rms > 1.35f * low_mid_rms);
     const bool mh_texture = (zcr_hz > 1000.0f) || (high_ratio > 0.08f);
-    const bool mh_rising = mh_texture && (mh_rms > std::max(0.012f, 2.8f * mh_slow_rms)) && (mh_rms > 1.35f * mh_mid_rms);
-    const bool high_rising = mh_texture && (high_rms > std::max(0.012f, 2.8f * high_slow_rms)) && (high_rms > 1.35f * high_mid_rms);
+    const bool mh_rising = mh_texture && (mh_rms > std::max(0.012f * s, 2.8f * mh_slow_rms)) && (mh_rms > 1.35f * mh_mid_rms);
+    const bool high_rising = mh_texture && (high_rms > std::max(0.012f * s, 2.8f * high_slow_rms)) && (high_rms > 1.35f * high_mid_rms);
     const bool rising = bb_rising || low_rising || mh_rising || high_rising;
 
     const float cur_jump_ratio = std::max({

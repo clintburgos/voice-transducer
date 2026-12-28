@@ -1,5 +1,5 @@
 #pragma once
-// Enumerates macOS CoreAudio devices by ID or substring name along with channel counts and supported sample rates.
+// Enumerates macOS CoreAudio devices by ID or unique name/substring along with transport safety flags and sample rates.
 
 #include <CoreAudio/CoreAudio.h>
 
@@ -20,9 +20,23 @@ struct AudioDeviceInfo {
     std::vector<double> available_sample_rates;
     bool is_default_input = false;
     bool is_default_output = false;
+    uint32_t transport_type = 0;
+    bool is_bluetooth = false;
+    bool is_built_in_speakers = false;
+};
+
+struct DeviceResolveResult {
+    std::optional<AudioDeviceInfo> device;
+    bool ambiguous = false;
+    std::vector<AudioDeviceInfo> matches;
 };
 
 std::vector<AudioDeviceInfo> enumerate_devices();
+
+DeviceResolveResult resolve_device_checked(const std::vector<AudioDeviceInfo>& devices,
+                                           const std::string& query,
+                                           bool require_input,
+                                           bool require_output);
 
 std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>& devices,
                                               const std::string& query,
@@ -30,5 +44,6 @@ std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>
                                               bool require_output);
 
 void print_device_list(const std::vector<AudioDeviceInfo>& devices, std::ostream& os);
+void print_device_list_json(const std::vector<AudioDeviceInfo>& devices, std::ostream& os);
 
 }  // namespace vt

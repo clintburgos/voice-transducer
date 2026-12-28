@@ -11,14 +11,20 @@ class TonalTracker {
 public:
     TonalTracker() noexcept;
 
-    void configure(float sample_rate) noexcept;
+    void configure(float sample_rate,
+                   float min_f0_hz = 75.0f,
+                   float max_f0_hz = 800.0f,
+                   float enter_db = -50.0f,
+                   float exit_db = -54.0f,
+                   float wind_hpf_hz = 5.0f) noexcept;
+    void set_thresholds_db(float enter_db, float exit_db) noexcept;
     void reset() noexcept;
     TonalFeatures process_sample(float x, bool suppress_tonal) noexcept;
 
 private:
-    static constexpr size_t kRingCapacity = 4096;
+    static constexpr size_t kRingCapacity = 8192;
     static constexpr size_t kRingMask = kRingCapacity - 1;
-    static constexpr size_t kMaxTau = 2600;  // Covers 75 Hz up to 192 kHz (2560 samples).
+    static constexpr size_t kMaxTau = 6464;  // Covers 30 Hz up to 192 kHz (6400 samples).
 
     struct Biquad {
         float b0 = 1.0f;
@@ -56,6 +62,9 @@ private:
     void run_cmndf_hop() noexcept;
 
     float sample_rate_ = kDefaultSampleRate;
+    float min_f0_hz_ = 75.0f;
+    float max_f0_hz_ = 800.0f;
+    float wind_hpf_hz_ = 5.0f;
 
     // 1st-order 5 Hz DC HPF for broadband RMS & formant pre-emphasis input.
     float dc_b0_ = 1.0f;

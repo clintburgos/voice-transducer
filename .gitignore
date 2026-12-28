@@ -1,4 +1,6 @@
 /build/
+/build-cmake/
+/dist/
 /voice-transducer
 *.o
 *.d

@@ -2,6 +2,7 @@
 #include "audio/auhal_engine.hpp"
 #include "audio/device_registry.hpp"
 #include "dsp/spsc_ring.hpp"
+#include "dsp/wav_io.hpp"
 
 #include <sys/wait.h>
 
@@ -203,6 +204,99 @@ void test_cli_smoke() {
 
     const int rc_bad_flag = run_cli_capture("--not-a-real-flag", out);
     VT_CHECK_MSG(rc_bad_flag != 0, "--not-a-real-flag unexpectedly succeeded");
+    // VoiceOver UX: parse errors must be single-line (no full --help dump).
+    VT_CHECK_MSG(out.find("Usage:") == std::string::npos,
+                 "Parse error unexpectedly dumped full usage text: %s", out.c_str());
+
+    const int rc_presets = run_cli_capture("--list-presets", out);
+    VT_CHECK_MSG(rc_presets == 0 && out.find("bass-sub") != std::string::npos,
+                 "--list-presets failed (rc=%d)", rc_presets);
+
+    const int rc_json = run_cli_capture("--list-devices --json", out);
+    VT_CHECK_MSG(rc_json == 0 && out.find("\"available_sample_rates\"") != std::string::npos,
+                 "--list-devices --json failed (rc=%d)", rc_json);
+    VT_CHECK_MSG(out.find("1000000000") == std::string::npos,
+                 "--list-devices --json leaked bogus continuous rate bound: %s", out.c_str());
+
+    const int rc_conflict = run_cli_capture("--tonal-only --perc-only", out);
+    VT_CHECK_MSG(rc_conflict != 0 && out.find("Conflicting flags") != std::string::npos,
+                 "--tonal-only --perc-only should fail cleanly: %s", out.c_str());
+
+    const int rc_bad_f0 = run_cli_capture("--min-f0 200 --max-f0 200", out);
+    VT_CHECK_MSG(rc_bad_f0 != 0 && out.find("min-f0") != std::string::npos,
+                 "--min-f0 200 --max-f0 200 should fail cleanly: %s", out.c_str());
+
+    const int rc_bad_prof = run_cli_capture("--save-profile ../escape_test", out);
+    VT_CHECK_MSG(rc_bad_prof != 0 && out.find("Invalid profile name") != std::string::npos,
+                 "--save-profile path traversal was not rejected: %s", out.c_str());
+
+    const int rc_dry_preset = run_cli_capture("--dry-mix 0.2 --preset vocal-coach --save-profile __vt_reg__ --offline-in __missing__.wav --offline-out /tmp/vt_no.wav", out);
+    (void)rc_dry_preset;
+    {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr) {
+            const std::string ppath = std::string(home) + "/.config/voice-transducer/__vt_reg__.cfg";
+            FILE* pf = std::fopen(ppath.c_str(), "r");
+            VT_CHECK_MSG(pf != nullptr, "Expected saved profile at %s", ppath.c_str());
+            if (pf != nullptr) {
+                char buf[4096]{};
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, pf);
+                std::fclose(pf);
+                const std::string body(buf, n);
+                VT_CHECK_MSG(body.find("dry_mix=0.2\n") != std::string::npos,
+                             "Explicit --dry-mix 0.2 was clobbered by --preset vocal-coach:\n%s", body.c_str());
+                VT_CHECK_MSG(body.find("formant_shift=") != std::string::npos && body.find("midi_ch=") != std::string::npos,
+                             "Saved profile missing extended fields:\n%s", body.c_str());
+            }
+            std::remove(ppath.c_str());
+        }
+    }
+
+    const int rc_setup = run_cli_capture("--check-setup", out);
+    VT_CHECK_MSG(rc_setup == 0 && out.find("setup check") != std::string::npos,
+                 "--check-setup failed (rc=%d)", rc_setup);
+
+    // Confirm --sr 96000 and --preset bass are accepted past flag parsing (fails only on nonexistent device).
+    const int rc_96k = run_cli_capture("--sr 96000 --preset bass --in __nonexistent_device__", out);
+    VT_CHECK_MSG(rc_96k != 0 && out.find("Unable to resolve input device") != std::string::npos,
+                 "--sr 96000 --preset bass failed parsing: %s", out.c_str());
+
+    // Confirm ambiguous substring matches fail loudly with candidate listing (if multiple Background devices exist).
+    const auto all_devs = vt::enumerate_devices();
+    int bg_out_count = 0;
+    for (const auto& d : all_devs) {
+        if (d.output_channels > 0 && d.name.find("Background") != std::string::npos) {
+            ++bg_out_count;
+        }
+    }
+    if (bg_out_count >= 2) {
+        const auto amb = vt::resolve_device_checked(all_devs, "Background", false, true);
+        VT_CHECK_MSG(!amb.device.has_value() && amb.ambiguous && amb.matches.size() >= 2,
+                     "Ambiguous 'Background' should fail loudly");
+        const int rc_amb = run_cli_capture("--aux-out Background", out);
+        VT_CHECK_MSG(rc_amb != 0 && out.find("Ambiguous") != std::string::npos,
+                     "--aux-out Background did not report ambiguity: %s", out.c_str());
+    }
+
+    // Offline WAV round-trip via CLI with feature CSV dump.
+    const std::string in_wav = "/tmp/vt_cli_in.wav";
+    const std::string out_wav = "/tmp/vt_cli_out.wav";
+    const std::string out_csv = "/tmp/vt_cli_feat.csv";
+    std::vector<vt::StereoSample> seed(1024);
+    for (size_t i = 0; i < seed.size(); ++i) {
+        const float v = 0.4f * std::sin(vt::kTwoPi * 220.0f * static_cast<float>(i) / 48000.0f);
+        seed[i] = vt::StereoSample{v, v};
+    }
+    std::string wav_err;
+    VT_CHECK(vt::write_wav_stereo_f32(in_wav, 48000, seed.data(), seed.size(), wav_err));
+    const int rc_off = run_cli_capture(
+        "--offline-in " + in_wav + " --offline-out " + out_wav + " --dump-features " + out_csv + " --preset bass",
+        out);
+    VT_CHECK_MSG(rc_off == 0 && out.find("Offline complete") != std::string::npos,
+                 "Offline CLI failed (rc=%d): %s", rc_off, out.c_str());
+    std::remove(in_wav.c_str());
+    std::remove(out_wav.c_str());
+    std::remove(out_csv.c_str());
 }
 
 }  // namespace

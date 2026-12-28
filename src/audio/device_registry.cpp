@@ -1,4 +1,4 @@
-// Enumerates macOS CoreAudio devices by ID or substring name along with channel counts and supported sample rates.
+// Enumerates macOS CoreAudio devices by ID or unique name/substring along with transport safety flags and sample rates.
 
 #include "audio/device_registry.hpp"
 
@@ -86,6 +86,19 @@ double get_nominal_sample_rate(AudioDeviceID id) {
     return static_cast<double>(sr);
 }
 
+uint32_t get_transport_type(AudioDeviceID id) {
+    UInt32 transport = 0;
+    UInt32 size = sizeof(transport);
+    AudioObjectPropertyAddress addr{
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(id, &addr, 0, nullptr, &size, &transport) != noErr) {
+        return 0;
+    }
+    return static_cast<uint32_t>(transport);
+}
+
 std::vector<double> get_available_sample_rates(AudioDeviceID id) {
     std::vector<double> rates;
     AudioObjectPropertyAddress addr{
@@ -109,15 +122,21 @@ std::vector<double> get_available_sample_rates(AudioDeviceID id) {
             continue;
         }
         if (std::abs(r.mMaximum - r.mMinimum) < 0.5) {
-            rates.push_back(r.mMinimum);
+            if (r.mMinimum >= 8000.0 && r.mMinimum <= 384000.0) {
+                rates.push_back(r.mMinimum);
+            }
         } else {
-            rates.push_back(r.mMinimum);
+            if (r.mMinimum >= 8000.0 && r.mMinimum <= 384000.0) {
+                rates.push_back(r.mMinimum);
+            }
             for (double std_sr : kStandardRates) {
-                if (std_sr > r.mMinimum && std_sr < r.mMaximum) {
+                if (std_sr >= r.mMinimum && std_sr <= r.mMaximum) {
                     rates.push_back(std_sr);
                 }
             }
-            rates.push_back(r.mMaximum);
+            if (r.mMaximum >= 8000.0 && r.mMaximum <= 384000.0) {
+                rates.push_back(r.mMaximum);
+            }
         }
     }
 
@@ -152,6 +171,24 @@ bool meets_requirements(const AudioDeviceInfo& d, bool require_input, bool requi
         return false;
     }
     return true;
+}
+
+std::string escape_json(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
 }
 
 }  // namespace
@@ -191,16 +228,25 @@ std::vector<AudioDeviceInfo> enumerate_devices() {
         info.available_sample_rates = get_available_sample_rates(id);
         info.is_default_input = (id == default_in);
         info.is_default_output = (id == default_out);
+        info.transport_type = get_transport_type(id);
+        const std::string lower_name = to_lower_ascii(info.name);
+        info.is_bluetooth = (info.transport_type == kAudioDeviceTransportTypeBluetooth ||
+                             info.transport_type == kAudioDeviceTransportTypeBluetoothLE ||
+                             lower_name.find("airpods") != std::string::npos);
+        info.is_built_in_speakers = (info.output_channels > 0 &&
+                                     info.transport_type == kAudioDeviceTransportTypeBuiltIn &&
+                                     lower_name.find("speaker") != std::string::npos);
         result.push_back(std::move(info));
     }
 
     return result;
 }
 
-std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>& devices,
-                                              const std::string& query,
-                                              bool require_input,
-                                              bool require_output) {
+DeviceResolveResult resolve_device_checked(const std::vector<AudioDeviceInfo>& devices,
+                                           const std::string& query,
+                                           bool require_input,
+                                           bool require_output) {
+    DeviceResolveResult res{};
     std::vector<const AudioDeviceInfo*> candidates;
     candidates.reserve(devices.size());
     for (const auto& d : devices) {
@@ -209,36 +255,41 @@ std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>
         }
     }
     if (candidates.empty()) {
-        return std::nullopt;
+        return res;
     }
 
     if (query.empty()) {
         if (require_input && !require_output) {
             for (const auto* c : candidates) {
                 if (c->is_default_input) {
-                    return *c;
+                    res.device = *c;
+                    return res;
                 }
             }
         } else if (require_output && !require_input) {
             for (const auto* c : candidates) {
                 if (c->is_default_output) {
-                    return *c;
+                    res.device = *c;
+                    return res;
                 }
             }
         } else if (require_input && require_output) {
             for (const auto* c : candidates) {
                 if (c->is_default_input && c->is_default_output) {
-                    return *c;
+                    res.device = *c;
+                    return res;
                 }
             }
         } else {
             for (const auto* c : candidates) {
                 if (c->is_default_input || c->is_default_output) {
-                    return *c;
+                    res.device = *c;
+                    return res;
                 }
             }
         }
-        return *candidates.front();
+        res.device = *candidates.front();
+        return res;
     }
 
     if (is_all_digits(query)) {
@@ -248,7 +299,8 @@ std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>
             const AudioDeviceID target_id = static_cast<AudioDeviceID>(parsed);
             for (const auto* c : candidates) {
                 if (c->id == target_id) {
-                    return *c;
+                    res.device = *c;
+                    return res;
                 }
             }
         }
@@ -256,28 +308,37 @@ std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>
 
     for (const auto* c : candidates) {
         if (c->name == query) {
-            return *c;
+            res.device = *c;
+            return res;
         }
     }
 
     const std::string query_lower = to_lower_ascii(query);
     for (const auto* c : candidates) {
         if (to_lower_ascii(c->name) == query_lower) {
-            return *c;
+            res.device = *c;
+            return res;
         }
     }
 
-    std::vector<const AudioDeviceInfo*> substr_matches;
     for (const auto* c : candidates) {
         if (to_lower_ascii(c->name).find(query_lower) != std::string::npos) {
-            substr_matches.push_back(c);
+            res.matches.push_back(*c);
         }
     }
-    if (!substr_matches.empty()) {
-        return *substr_matches.front();
+    if (res.matches.size() == 1) {
+        res.device = res.matches.front();
+    } else if (res.matches.size() > 1) {
+        res.ambiguous = true;
     }
+    return res;
+}
 
-    return std::nullopt;
+std::optional<AudioDeviceInfo> resolve_device(const std::vector<AudioDeviceInfo>& devices,
+                                              const std::string& query,
+                                              bool require_input,
+                                              bool require_output) {
+    return resolve_device_checked(devices, query, require_input, require_output).device;
 }
 
 void print_device_list(const std::vector<AudioDeviceInfo>& devices, std::ostream& os) {
@@ -300,8 +361,39 @@ void print_device_list(const std::vector<AudioDeviceInfo>& devices, std::ostream
         } else if (d.is_default_output) {
             os << " | default-out";
         }
+        if (d.is_bluetooth) {
+            os << " | bluetooth";
+        }
+        if (d.is_built_in_speakers) {
+            os << " | built-in-speakers";
+        }
         os << '\n';
     }
+}
+
+void print_device_list_json(const std::vector<AudioDeviceInfo>& devices, std::ostream& os) {
+    os << "[\n";
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const auto& d = devices[i];
+        os << "  {\n"
+           << "    \"id\": " << d.id << ",\n"
+           << "    \"name\": \"" << escape_json(d.name) << "\",\n"
+           << "    \"input_channels\": " << d.input_channels << ",\n"
+           << "    \"output_channels\": " << d.output_channels << ",\n"
+           << "    \"nominal_sample_rate\": " << std::fixed << std::setprecision(1) << d.nominal_sample_rate << ",\n"
+           << "    \"available_sample_rates\": [";
+        for (size_t r = 0; r < d.available_sample_rates.size(); ++r) {
+            if (r > 0) os << ", ";
+            os << static_cast<long long>(std::llround(d.available_sample_rates[r]));
+        }
+        os << "],\n"
+           << "    \"is_default_input\": " << (d.is_default_input ? "true" : "false") << ",\n"
+           << "    \"is_default_output\": " << (d.is_default_output ? "true" : "false") << ",\n"
+           << "    \"is_bluetooth\": " << (d.is_bluetooth ? "true" : "false") << ",\n"
+           << "    \"is_built_in_speakers\": " << (d.is_built_in_speakers ? "true" : "false") << "\n"
+           << "  }" << (i + 1 < devices.size() ? "," : "") << "\n";
+    }
+    os << "]\n";
 }
 
 }  // namespace vt

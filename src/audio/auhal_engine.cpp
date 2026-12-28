@@ -1,4 +1,4 @@
-// Drives low-latency CoreAudio input and dual output AudioUnits over SPSC rings with filtered-PI drift resampling and xrun/callback timing telemetry.
+// Drives low-latency CoreAudio input and dual output AudioUnits over SPSC rings with drift resampling, stem routing, hot-plug listeners, and lock-free telemetry/MIDI/recording queues.
 
 #include "audio/auhal_engine.hpp"
 
@@ -129,12 +129,99 @@ AuhalEngine::~AuhalEngine() {
     stop();
 }
 
+OSStatus AuhalEngine::device_listener_proc(AudioObjectID object_id,
+                                           UInt32 num_addresses,
+                                           const AudioObjectPropertyAddress* addresses,
+                                           void* client_data) {
+    auto* self = static_cast<AuhalEngine*>(client_data);
+    if (self == nullptr || addresses == nullptr || !self->running_.load(std::memory_order_acquire)) {
+        return noErr;
+    }
+    for (UInt32 i = 0; i < num_addresses; ++i) {
+        if (addresses[i].mSelector == kAudioDevicePropertyDeviceIsAlive) {
+            UInt32 alive = 1;
+            UInt32 size = sizeof(alive);
+            const OSStatus err = AudioObjectGetPropertyData(object_id, &addresses[i], 0, nullptr, &size, &alive);
+            if (err != noErr || alive == 0) {
+                self->device_lost_.store(true, std::memory_order_release);
+            }
+        } else if (addresses[i].mSelector == kAudioDevicePropertyNominalSampleRate) {
+            Float64 sr = 0.0;
+            UInt32 size = sizeof(sr);
+            if (AudioObjectGetPropertyData(object_id, &addresses[i], 0, nullptr, &size, &sr) == noErr && sr > 0.0) {
+                for (const auto& ld : self->listened_devices_) {
+                    if (ld.id == object_id && ld.expected_sr > 0.0 &&
+                        std::abs(static_cast<double>(sr) - ld.expected_sr) > 0.5) {
+                        self->sr_changed_.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return noErr;
+}
+
+void AuhalEngine::install_listeners() {
+    remove_listeners();
+    auto add_for = [&](AudioDeviceID id, double expected_sr) {
+        if (id == 0) {
+            return;
+        }
+        for (const auto& existing : listened_devices_) {
+            if (existing.id == id) {
+                return;
+            }
+        }
+        AudioObjectPropertyAddress alive_addr{
+            kAudioDevicePropertyDeviceIsAlive,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain};
+        AudioObjectPropertyAddress sr_addr{
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain};
+        AudioObjectAddPropertyListener(id, &alive_addr, &AuhalEngine::device_listener_proc, this);
+        AudioObjectAddPropertyListener(id, &sr_addr, &AuhalEngine::device_listener_proc, this);
+        listened_devices_.push_back(ListenedDevice{id, expected_sr});
+    };
+    add_for(cfg_.input_device.id, actual_in_sr_);
+    add_for(cfg_.output_device.id, primary_.actual_sr);
+    if (cfg_.aux_output_device.has_value()) {
+        add_for(cfg_.aux_output_device->id, aux_.actual_sr);
+    }
+}
+
+void AuhalEngine::remove_listeners() {
+    AudioObjectPropertyAddress alive_addr{
+        kAudioDevicePropertyDeviceIsAlive,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain};
+    AudioObjectPropertyAddress sr_addr{
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain};
+    for (const auto& ld : listened_devices_) {
+        AudioObjectRemovePropertyListener(ld.id, &alive_addr, &AuhalEngine::device_listener_proc, this);
+        AudioObjectRemovePropertyListener(ld.id, &sr_addr, &AuhalEngine::device_listener_proc, this);
+    }
+    listened_devices_.clear();
+}
+
 bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
     stop();
     cfg_ = cfg;
+    device_lost_.store(false, std::memory_order_release);
+    sr_changed_.store(false, std::memory_order_release);
 
     if (cfg_.input_device.id == 0 || cfg_.input_device.input_channels == 0) {
         err_msg = "Invalid input device (no input channels)";
+        return false;
+    }
+    if (cfg_.in_channel_1based > cfg_.input_device.input_channels) {
+        err_msg = "Requested --in-ch " + std::to_string(cfg_.in_channel_1based) +
+                  " exceeds device input channels (" +
+                  std::to_string(cfg_.input_device.input_channels) + ")";
         return false;
     }
     if (cfg_.output_device.id == 0 || cfg_.output_device.output_channels == 0) {
@@ -180,7 +267,9 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
         return false;
     }
 
-    try_set_device_sample_rate(cfg_.input_device, cfg_.sample_rate);
+    if (!cfg_.follow_clock) {
+        try_set_device_sample_rate(cfg_.input_device, cfg_.sample_rate);
+    }
     try_set_device_buffer_frames(in_id, cfg_.buffer_frames);
 
     UInt32 max_frames = static_cast<UInt32>(kMaxBlockFrames);
@@ -198,6 +287,7 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
     }
 
     in_channels_ = std::max<uint32_t>(1, hw_in_asbd.mChannelsPerFrame > 0 ? hw_in_asbd.mChannelsPerFrame : cfg_.input_device.input_channels);
+    selected_in_ch_ = cfg_.in_channel_1based;
     const double negotiated_in_sr = (hw_in_asbd.mSampleRate > 0.0) ? hw_in_asbd.mSampleRate : read_device_nominal_sr(in_id, cfg_.sample_rate);
     const AudioStreamBasicDescription client_in_asbd = make_noninterleaved_f32_asbd(negotiated_in_sr, in_channels_);
     if (AudioUnitSetProperty(in_unit_, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client_in_asbd, sizeof(client_in_asbd)) != noErr) {
@@ -214,7 +304,7 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
     }
 
     if (AudioUnitInitialize(in_unit_) != noErr) {
-        err_msg = "Failed to initialize input AUHAL";
+        err_msg = "Failed to initialize input AUHAL (check macOS Microphone permission in System Settings -> Privacy & Security -> Microphone)";
         cleanup_units();
         return false;
     }
@@ -232,13 +322,18 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
     }
     actual_in_frames_ = read_device_buffer_frames(in_id, cfg_.buffer_frames);
 
-    engine_sr_ = (std::abs(actual_in_sr_ - cfg_.sample_rate) > 0.5) ? actual_in_sr_ : cfg_.sample_rate;
+    engine_sr_ = (cfg_.follow_clock || std::abs(actual_in_sr_ - cfg_.sample_rate) > 0.5)
+                     ? actual_in_sr_
+                     : cfg_.sample_rate;
 
     // 2. Configure Primary & Optional Auxiliary Output AUHALs
     auto setup_output_unit = [&](OutputStream& out,
                                  const AudioDeviceInfo& dev,
                                  AURenderCallback cb_proc,
+                                 bool use_stems,
                                  const char* label) -> bool {
+        out.device_id = dev.id;
+        out.stems_mode = use_stems;
         if (AudioComponentInstanceNew(comp, &out.unit) != noErr || out.unit == nullptr) {
             err_msg = std::string("Failed to instantiate ") + label + " AUHAL";
             return false;
@@ -255,7 +350,9 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
         }
 
         if (out_id != in_id) {
-            try_set_device_sample_rate(dev, cfg_.sample_rate);
+            if (!cfg_.follow_clock) {
+                try_set_device_sample_rate(dev, cfg_.sample_rate);
+            }
             try_set_device_buffer_frames(out_id, cfg_.buffer_frames);
         }
 
@@ -310,8 +407,10 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
         out.target_prefill = std::min<size_t>(out.target_prefill, kRingCapacity / 2);
 
         out.ring.clear();
+        out.stem_ring.clear();
         out.resampler.configure(engine_sr_, out.actual_sr, out.target_prefill);
         out.scratch.assign(kMaxBlockFrames, StereoSample{});
+        out.stem_scratch.assign(kMaxBlockFrames, StemOutputs{});
         out.callbacks.store(0, std::memory_order_relaxed);
         out.rt_underruns = 0;
         out.underruns.store(0, std::memory_order_relaxed);
@@ -319,39 +418,77 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
         return true;
     };
 
-    if (!setup_output_unit(primary_, cfg_.output_device, &AuhalEngine::primary_render_callback, "primary output")) {
+    if (!setup_output_unit(primary_, cfg_.output_device, &AuhalEngine::primary_render_callback, false, "primary output")) {
         cleanup_units();
         return false;
     }
 
     has_aux_ = cfg_.aux_output_device.has_value();
+    aux_stems_ = has_aux_ && cfg_.stems_mode;
     if (has_aux_) {
-        if (!setup_output_unit(aux_, *cfg_.aux_output_device, &AuhalEngine::aux_render_callback, "auxiliary output")) {
+        if (!setup_output_unit(aux_, *cfg_.aux_output_device, &AuhalEngine::aux_render_callback, aux_stems_, "auxiliary output")) {
             cleanup_units();
             return false;
         }
     }
 
     // 3. Configure DSP engine and pre-allocate all RT scratch buffers before AudioOutputUnitStart
-    EngineConfig dsp_cfg;
+    EngineConfig dsp_cfg = cfg_.dsp_config;
     dsp_cfg.sample_rate = static_cast<float>(engine_sr_);
     dsp_cfg.dry_mix = cfg_.dry_mix;
     dsp_engine_.configure(dsp_cfg);
 
+    rt_bypass_.store(dsp_cfg.bypass, std::memory_order_relaxed);
+    rt_perc_mute_.store(dsp_cfg.perc_mute, std::memory_order_relaxed);
+    rt_tonal_mute_.store(dsp_cfg.tonal_mute, std::memory_order_relaxed);
+    rt_dry_mix_.store(dsp_cfg.dry_mix, std::memory_order_relaxed);
+    rt_input_gain_.store(dsp_cfg.input_gain, std::memory_order_relaxed);
+    rt_perc_level_.store(dsp_cfg.perc_level, std::memory_order_relaxed);
+    rt_tonal_level_.store(dsp_cfg.tonal_level, std::memory_order_relaxed);
+    rt_sub_level_.store(dsp_cfg.sub_level, std::memory_order_relaxed);
+
     mono_scratch_.assign(kMaxBlockFrames, 0.0f);
-    stereo_float_scratch_.assign(kMaxBlockFrames * 2, 0.0f);
     stereo_sample_scratch_.assign(kMaxBlockFrames, StereoSample{});
+    stem_sample_scratch_.assign(kMaxBlockFrames, StemOutputs{});
     auhal_in_storage_.assign(static_cast<size_t>(in_channels_) * kMaxBlockFrames, 0.0f);
     const size_t abl_bytes = offsetof(AudioBufferList, mBuffers) + static_cast<size_t>(in_channels_) * sizeof(AudioBuffer);
     auhal_in_abl_bytes_.assign(abl_bytes, 0);
+
+    enable_midi_events_ = cfg_.enable_midi_events;
+    midi_ring_.clear();
+    midi_tonal_active_ = false;
+    midi_tonal_note_ = 0;
+    kick_note_off_rem_ = 0;
+    snare_note_off_rem_ = 0;
+    hat_note_off_rem_ = 0;
+    midi_cc_decim_ = 0;
+
+    enable_record_ring_ = cfg_.enable_record_ring;
+    record_ring_.clear();
+
+    primary_.chime_pos = 0;
+    primary_.chime_len = cfg_.ready_chime ? static_cast<size_t>(std::lround(0.09 * primary_.actual_sr)) : 0;
+    aux_.chime_pos = 0;
+    aux_.chime_len = 0;
 
     input_callbacks_.store(0, std::memory_order_relaxed);
     max_callback_ns_.store(0, std::memory_order_relaxed);
     total_callback_ns_.store(0, std::memory_order_relaxed);
     peak_abs_.store(0.0f, std::memory_order_relaxed);
+    in_rms_.store(0.0f, std::memory_order_relaxed);
+    out_rms_.store(0.0f, std::memory_order_relaxed);
     rt_output_non_finite_ = 0;
     non_finite_count_.store(0, std::memory_order_relaxed);
+    clipped_count_.store(0, std::memory_order_relaxed);
+    kick_count_.store(0, std::memory_order_relaxed);
+    snare_count_.store(0, std::memory_order_relaxed);
+    hat_count_.store(0, std::memory_order_relaxed);
+    last_f0_hz_.store(0.0f, std::memory_order_relaxed);
+    last_f1_hz_.store(0.0f, std::memory_order_relaxed);
+    last_f2_hz_.store(0.0f, std::memory_order_relaxed);
+    last_voiced_.store(false, std::memory_order_relaxed);
 
+    install_listeners();
     running_.store(true, std::memory_order_release);
 
     if (AudioOutputUnitStart(primary_.unit) != noErr) {
@@ -375,6 +512,7 @@ bool AuhalEngine::start(const AuhalConfig& cfg, std::string& err_msg) {
 
 void AuhalEngine::stop() {
     running_.store(false, std::memory_order_release);
+    remove_listeners();
     cleanup_units();
 }
 
@@ -398,6 +536,28 @@ void AuhalEngine::cleanup_units() {
         aux_.unit = nullptr;
     }
     has_aux_ = false;
+    aux_stems_ = false;
+}
+
+std::vector<MidiEvent> AuhalEngine::active_note_offs() const {
+    std::vector<MidiEvent> out;
+    if (!enable_midi_events_) {
+        return out;
+    }
+    const uint8_t midi_ch = cfg_.midi_out.channel & 0x0Fu;
+    if (midi_tonal_active_) {
+        out.push_back(MidiEvent{MidiEventType::NoteOff, midi_ch, midi_tonal_note_, 0});
+    }
+    if (kick_note_off_rem_ > 0) {
+        out.push_back(MidiEvent{MidiEventType::NoteOff, midi_ch, cfg_.midi_out.kick_note, 0});
+    }
+    if (snare_note_off_rem_ > 0) {
+        out.push_back(MidiEvent{MidiEventType::NoteOff, midi_ch, cfg_.midi_out.snare_note, 0});
+    }
+    if (hat_note_off_rem_ > 0) {
+        out.push_back(MidiEvent{MidiEventType::NoteOff, midi_ch, cfg_.midi_out.hat_note, 0});
+    }
+    return out;
 }
 
 AuhalStats AuhalEngine::snapshot_stats() const noexcept {
@@ -425,7 +585,19 @@ AuhalStats AuhalEngine::snapshot_stats() const noexcept {
                             ? (static_cast<double>(total_ns) / static_cast<double>(s.input_callbacks)) * 1e-6
                             : 0.0;
     s.peak_abs = peak_abs_.load(std::memory_order_relaxed);
+    s.in_rms = in_rms_.load(std::memory_order_relaxed);
+    s.out_rms = out_rms_.load(std::memory_order_relaxed);
     s.non_finite_count = non_finite_count_.load(std::memory_order_relaxed);
+    s.clipped_count = clipped_count_.load(std::memory_order_relaxed);
+    s.kick_count = kick_count_.load(std::memory_order_relaxed);
+    s.snare_count = snare_count_.load(std::memory_order_relaxed);
+    s.hat_count = hat_count_.load(std::memory_order_relaxed);
+    s.last_f0_hz = last_f0_hz_.load(std::memory_order_relaxed);
+    s.last_f1_hz = last_f1_hz_.load(std::memory_order_relaxed);
+    s.last_f2_hz = last_f2_hz_.load(std::memory_order_relaxed);
+    s.last_voiced = last_voiced_.load(std::memory_order_relaxed);
+    s.device_lost = device_lost_.load(std::memory_order_relaxed);
+    s.sample_rate_changed = sr_changed_.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -488,35 +660,146 @@ OSStatus AuhalEngine::handle_input(AudioUnitRenderActionFlags* io_action_flags,
         return err;
     }
 
+    // Apply lock-free runtime parameter updates at block boundary.
+    dsp_engine_.set_bypass(rt_bypass_.load(std::memory_order_relaxed));
+    dsp_engine_.set_perc_mute(rt_perc_mute_.load(std::memory_order_relaxed));
+    dsp_engine_.set_tonal_mute(rt_tonal_mute_.load(std::memory_order_relaxed));
+    dsp_engine_.set_dry_mix(rt_dry_mix_.load(std::memory_order_relaxed));
+    dsp_engine_.set_input_gain(rt_input_gain_.load(std::memory_order_relaxed));
+    dsp_engine_.set_perc_level(rt_perc_level_.load(std::memory_order_relaxed));
+    dsp_engine_.set_tonal_level(rt_tonal_level_.load(std::memory_order_relaxed));
+    dsp_engine_.set_sub_level(rt_sub_level_.load(std::memory_order_relaxed));
+
     const size_t frames = static_cast<size_t>(in_number_frames);
-    const float inv_ch = 1.0f / static_cast<float>(in_channels_);
-    for (size_t i = 0; i < frames; ++i) {
-        float sum = 0.0f;
-        for (uint32_t c = 0; c < in_channels_; ++c) {
-            const auto* ch_ptr = static_cast<const float*>(abl->mBuffers[c].mData);
-            const float v = ch_ptr[i];
-            sum += std::isfinite(v) ? v : 0.0f;
+    float in_sum_sq = 0.0f;
+    if (selected_in_ch_ >= 1 && selected_in_ch_ <= in_channels_) {
+        const auto* ch_ptr = static_cast<const float*>(abl->mBuffers[selected_in_ch_ - 1].mData);
+        for (size_t i = 0; i < frames; ++i) {
+            const float v = std::isfinite(ch_ptr[i]) ? ch_ptr[i] : 0.0f;
+            mono_scratch_[i] = v;
+            in_sum_sq += v * v;
         }
-        mono_scratch_[i] = sum * inv_ch;
+    } else {
+        const float inv_ch = 1.0f / static_cast<float>(in_channels_);
+        for (size_t i = 0; i < frames; ++i) {
+            float sum = 0.0f;
+            for (uint32_t c = 0; c < in_channels_; ++c) {
+                const auto* ch_ptr = static_cast<const float*>(abl->mBuffers[c].mData);
+                const float v = ch_ptr[i];
+                sum += std::isfinite(v) ? v : 0.0f;
+            }
+            const float m = sum * inv_ch;
+            mono_scratch_[i] = m;
+            in_sum_sq += m * m;
+        }
     }
 
-    dsp_engine_.process_block(mono_scratch_.data(), stereo_float_scratch_.data(), frames);
-
     float block_peak = 0.0f;
+    float out_sum_sq = 0.0f;
     uint64_t block_non_finite = 0;
+    uint64_t block_kicks = 0;
+    uint64_t block_snares = 0;
+    uint64_t block_hats = 0;
+
+    const int gate_off_frames = static_cast<int>(0.025 * engine_sr_);
+    const uint8_t midi_ch = cfg_.midi_out.channel & 0x0Fu;
+
     for (size_t i = 0; i < frames; ++i) {
-        float l = stereo_float_scratch_[2 * i];
-        float r = stereo_float_scratch_[2 * i + 1];
-        if (!std::isfinite(l)) {
+        StemOutputs st{};
+        StereoSample s = dsp_engine_.process_sample_stems(mono_scratch_[i], st);
+        if (!std::isfinite(s.l)) {
             ++block_non_finite;
-            l = 0.0f;
+            s.l = 0.0f;
         }
-        if (!std::isfinite(r)) {
+        if (!std::isfinite(s.r)) {
             ++block_non_finite;
-            r = 0.0f;
+            s.r = 0.0f;
         }
-        block_peak = std::max(block_peak, std::max(std::abs(l), std::abs(r)));
-        stereo_sample_scratch_[i] = StereoSample{l, r};
+        st.mix = s;
+        block_peak = std::max(block_peak, std::max(std::abs(s.l), std::abs(s.r)));
+        out_sum_sq += 0.5f * (s.l * s.l + s.r * s.r);
+        stereo_sample_scratch_[i] = s;
+        if (aux_stems_) {
+            stem_sample_scratch_[i] = st;
+        }
+
+        const auto& pf = dsp_engine_.last_percussion();
+        if (pf.triggered) {
+            const uint8_t vel = static_cast<uint8_t>(std::clamp(std::lround(pf.velocity * 127.0f), 1L, 127L));
+            if (pf.drum == DrumClass::Kick) {
+                ++block_kicks;
+                if (enable_midi_events_) {
+                    midi_ring_.push(MidiEvent{MidiEventType::NoteOn, midi_ch, cfg_.midi_out.kick_note, vel});
+                    kick_note_off_rem_ = gate_off_frames;
+                }
+            } else if (pf.drum == DrumClass::Snare) {
+                ++block_snares;
+                if (enable_midi_events_) {
+                    midi_ring_.push(MidiEvent{MidiEventType::NoteOn, midi_ch, cfg_.midi_out.snare_note, vel});
+                    snare_note_off_rem_ = gate_off_frames;
+                }
+            } else if (pf.drum == DrumClass::HiHat) {
+                ++block_hats;
+                if (enable_midi_events_) {
+                    midi_ring_.push(MidiEvent{MidiEventType::NoteOn, midi_ch, cfg_.midi_out.hat_note, vel});
+                    hat_note_off_rem_ = gate_off_frames;
+                }
+            }
+        }
+
+        if (enable_midi_events_) {
+            if (kick_note_off_rem_ > 0 && --kick_note_off_rem_ == 0) {
+                midi_ring_.push(MidiEvent{MidiEventType::NoteOff, midi_ch, cfg_.midi_out.kick_note, 0});
+            }
+            if (snare_note_off_rem_ > 0 && --snare_note_off_rem_ == 0) {
+                midi_ring_.push(MidiEvent{MidiEventType::NoteOff, midi_ch, cfg_.midi_out.snare_note, 0});
+            }
+            if (hat_note_off_rem_ > 0 && --hat_note_off_rem_ == 0) {
+                midi_ring_.push(MidiEvent{MidiEventType::NoteOff, midi_ch, cfg_.midi_out.hat_note, 0});
+            }
+        }
+    }
+
+    const auto& tf = dsp_engine_.last_tonal();
+    const bool tonal_midi_enabled = enable_midi_events_ &&
+                                    !dsp_engine_.config().perc_only &&
+                                    !dsp_engine_.config().bypass &&
+                                    !dsp_engine_.config().tonal_mute;
+    if (enable_midi_events_) {
+        if ((!tonal_midi_enabled || !tf.voiced) && midi_tonal_active_) {
+            midi_ring_.push(MidiEvent{MidiEventType::NoteOff, midi_ch, midi_tonal_note_, 0});
+            midi_tonal_active_ = false;
+        } else if (tonal_midi_enabled && tf.voiced) {
+            const float f_midi = 69.0f + 12.0f * std::log2(std::max(tf.f0_hz, 20.0f) / 440.0f);
+            if (!midi_tonal_active_) {
+                const uint8_t note = static_cast<uint8_t>(std::clamp(std::lround(f_midi), 0L, 127L));
+                const uint8_t vel = static_cast<uint8_t>(std::clamp(std::lround(tf.env * 255.0f), 1L, 127L));
+                midi_ring_.push(MidiEvent{MidiEventType::NoteOn, midi_ch, note, vel});
+                midi_tonal_note_ = note;
+                midi_tonal_active_ = true;
+                midi_cc_decim_ = 0;
+            } else if (std::abs(f_midi - static_cast<float>(midi_tonal_note_)) > 2.0f) {
+                const uint8_t new_note = static_cast<uint8_t>(std::clamp(std::lround(f_midi), 0L, 127L));
+                const uint8_t vel = static_cast<uint8_t>(std::clamp(std::lround(tf.env * 255.0f), 1L, 127L));
+                midi_ring_.push(MidiEvent{MidiEventType::NoteOff, midi_ch, midi_tonal_note_, 0});
+                midi_ring_.push(MidiEvent{MidiEventType::NoteOn, midi_ch, new_note, vel});
+                midi_tonal_note_ = new_note;
+                midi_cc_decim_ = 0;
+            } else if (++midi_cc_decim_ >= 4) {
+                midi_cc_decim_ = 0;
+                const float bend_semi = std::clamp(f_midi - static_cast<float>(midi_tonal_note_), -2.0f, 2.0f);
+                const int bend_14 = std::clamp(static_cast<int>(std::lround(8192.0f + bend_semi * 4096.0f)), 0, 16383);
+                midi_ring_.push(MidiEvent{
+                    MidiEventType::PitchBend,
+                    midi_ch,
+                    static_cast<uint8_t>(bend_14 & 0x7Fu),
+                    static_cast<uint8_t>((bend_14 >> 7) & 0x7Fu)});
+                const uint8_t expr = static_cast<uint8_t>(std::clamp(std::lround(tf.env * 254.0f), 0L, 127L));
+                midi_ring_.push(MidiEvent{MidiEventType::ControlChange, midi_ch, 11, expr});
+                const uint8_t breath = static_cast<uint8_t>(std::clamp(std::lround(tf.noisiness * 127.0f), 0L, 127L));
+                midi_ring_.push(MidiEvent{MidiEventType::ControlChange, midi_ch, 2, breath});
+            }
+        }
     }
 
     const size_t pushed_primary = primary_.ring.push_batch(stereo_sample_scratch_.data(), frames);
@@ -525,16 +808,37 @@ OSStatus AuhalEngine::handle_input(AudioUnitRenderActionFlags* io_action_flags,
     }
 
     if (has_aux_) {
-        const size_t pushed_aux = aux_.ring.push_batch(stereo_sample_scratch_.data(), frames);
-        if (pushed_aux < frames) {
-            aux_.overruns.fetch_add(frames - pushed_aux, std::memory_order_relaxed);
+        if (aux_stems_) {
+            const size_t pushed_aux = aux_.stem_ring.push_batch(stem_sample_scratch_.data(), frames);
+            if (pushed_aux < frames) {
+                aux_.overruns.fetch_add(frames - pushed_aux, std::memory_order_relaxed);
+            }
+        } else {
+            const size_t pushed_aux = aux_.ring.push_batch(stereo_sample_scratch_.data(), frames);
+            if (pushed_aux < frames) {
+                aux_.overruns.fetch_add(frames - pushed_aux, std::memory_order_relaxed);
+            }
         }
+    }
+
+    if (enable_record_ring_) {
+        record_ring_.push_batch(stereo_sample_scratch_.data(), frames);
     }
 
     const SafetyMetrics& sm = dsp_engine_.safety_metrics();
     rt_output_non_finite_ += block_non_finite;
     update_atomic_max(peak_abs_, std::max(block_peak, sm.peak_abs));
+    in_rms_.store(std::sqrt(in_sum_sq / static_cast<float>(frames)), std::memory_order_relaxed);
+    out_rms_.store(std::sqrt(out_sum_sq / static_cast<float>(frames)), std::memory_order_relaxed);
     non_finite_count_.store(sm.non_finite_count + rt_output_non_finite_, std::memory_order_relaxed);
+    clipped_count_.store(sm.clipped_count, std::memory_order_relaxed);
+    if (block_kicks) kick_count_.fetch_add(block_kicks, std::memory_order_relaxed);
+    if (block_snares) snare_count_.fetch_add(block_snares, std::memory_order_relaxed);
+    if (block_hats) hat_count_.fetch_add(block_hats, std::memory_order_relaxed);
+    last_f0_hz_.store(tf.f0_hz, std::memory_order_relaxed);
+    last_f1_hz_.store(tf.f1_hz, std::memory_order_relaxed);
+    last_f2_hz_.store(tf.f2_hz, std::memory_order_relaxed);
+    last_voiced_.store(tf.voiced, std::memory_order_relaxed);
 
     const uint64_t elapsed_ns = static_cast<uint64_t>(
         static_cast<double>(mach_absolute_time() - t0) * mach_ns_per_tick_);
@@ -558,47 +862,111 @@ OSStatus AuhalEngine::handle_output(OutputStream& stream,
     size_t offset = 0;
     while (offset < total_frames) {
         const size_t chunk = std::min(total_frames - offset, kMaxBlockFrames);
-        stream.resampler.pull_stereo(stream.ring, stream.scratch.data(), chunk, stream.rt_underruns);
 
-        if (io_data->mNumberBuffers == 1) {
-            auto* buf = static_cast<float*>(io_data->mBuffers[0].mData);
-            if (buf != nullptr) {
-                const uint32_t ch = io_data->mBuffers[0].mNumberChannels;
-                if (ch <= 1) {
+        if (stream.stems_mode) {
+            stream.resampler.pull_stems(stream.stem_ring, stream.stem_scratch.data(), chunk, stream.rt_underruns);
+            if (io_data->mNumberBuffers == 1) {
+                auto* buf = static_cast<float*>(io_data->mBuffers[0].mData);
+                if (buf != nullptr) {
+                    const uint32_t ch = io_data->mBuffers[0].mNumberChannels;
                     for (size_t i = 0; i < chunk; ++i) {
-                        buf[offset + i] = 0.5f * (stream.scratch[i].l + stream.scratch[i].r);
-                    }
-                } else {
-                    for (size_t i = 0; i < chunk; ++i) {
+                        const auto& st = stream.stem_scratch[i];
                         const size_t base = (offset + i) * ch;
-                        buf[base] = stream.scratch[i].l;
-                        buf[base + 1] = stream.scratch[i].r;
-                        for (uint32_t c = 2; c < ch; ++c) {
-                            buf[base + c] = 0.0f;
+                        const float vals[12] = {
+                            st.mix.l, st.mix.r,
+                            st.kick.l, st.kick.r,
+                            st.snare.l, st.snare.r,
+                            st.hat.l, st.hat.r,
+                            st.tonal.l, st.tonal.r,
+                            st.dry.l, st.dry.r};
+                        for (uint32_t c = 0; c < ch; ++c) {
+                            buf[base + c] = (c < 12) ? vals[c] : 0.0f;
                         }
+                    }
+                }
+            } else {
+                auto write_pair = [&](UInt32 c0, auto member) noexcept {
+                    if (c0 < io_data->mNumberBuffers) {
+                        auto* l = static_cast<float*>(io_data->mBuffers[c0].mData);
+                        if (l != nullptr) {
+                            for (size_t i = 0; i < chunk; ++i) l[offset + i] = (stream.stem_scratch[i].*member).l;
+                        }
+                    }
+                    if (c0 + 1 < io_data->mNumberBuffers) {
+                        auto* r = static_cast<float*>(io_data->mBuffers[c0 + 1].mData);
+                        if (r != nullptr) {
+                            for (size_t i = 0; i < chunk; ++i) r[offset + i] = (stream.stem_scratch[i].*member).r;
+                        }
+                    }
+                };
+                write_pair(0, &StemOutputs::mix);
+                write_pair(2, &StemOutputs::kick);
+                write_pair(4, &StemOutputs::snare);
+                write_pair(6, &StemOutputs::hat);
+                write_pair(8, &StemOutputs::tonal);
+                write_pair(10, &StemOutputs::dry);
+                for (UInt32 c = 12; c < io_data->mNumberBuffers; ++c) {
+                    auto* extra = static_cast<float*>(io_data->mBuffers[c].mData);
+                    if (extra != nullptr) {
+                        std::fill_n(extra + offset, chunk, 0.0f);
                     }
                 }
             }
         } else {
-            auto* ch0 = static_cast<float*>(io_data->mBuffers[0].mData);
-            auto* ch1 = static_cast<float*>(io_data->mBuffers[1].mData);
-            if (ch0 != nullptr && ch1 != nullptr) {
-                for (size_t i = 0; i < chunk; ++i) {
-                    ch0[offset + i] = stream.scratch[i].l;
-                    ch1[offset + i] = stream.scratch[i].r;
+            stream.resampler.pull_stereo(stream.ring, stream.scratch.data(), chunk, stream.rt_underruns);
+
+            if (stream.chime_pos < stream.chime_len && stream.actual_sr > 0.0) {
+                const float inv_len = 1.0f / static_cast<float>(stream.chime_len);
+                const float w = kTwoPi * 523.25f / static_cast<float>(stream.actual_sr);
+                for (size_t i = 0; i < chunk && stream.chime_pos < stream.chime_len; ++i, ++stream.chime_pos) {
+                    const float p = static_cast<float>(stream.chime_pos);
+                    const float env = 0.16f * std::sin(kPi * p * inv_len);
+                    const float c = env * std::sin(w * p);
+                    stream.scratch[i].l = std::clamp(stream.scratch[i].l + c, -1.0f, 1.0f);
+                    stream.scratch[i].r = std::clamp(stream.scratch[i].r + c, -1.0f, 1.0f);
                 }
             }
-            for (UInt32 c = 2; c < io_data->mNumberBuffers; ++c) {
-                auto* extra = static_cast<float*>(io_data->mBuffers[c].mData);
-                if (extra != nullptr) {
-                    std::fill_n(extra + offset, chunk, 0.0f);
+
+            if (io_data->mNumberBuffers == 1) {
+                auto* buf = static_cast<float*>(io_data->mBuffers[0].mData);
+                if (buf != nullptr) {
+                    const uint32_t ch = io_data->mBuffers[0].mNumberChannels;
+                    if (ch <= 1) {
+                        for (size_t i = 0; i < chunk; ++i) {
+                            buf[offset + i] = 0.5f * (stream.scratch[i].l + stream.scratch[i].r);
+                        }
+                    } else {
+                        for (size_t i = 0; i < chunk; ++i) {
+                            const size_t base = (offset + i) * ch;
+                            buf[base] = stream.scratch[i].l;
+                            buf[base + 1] = stream.scratch[i].r;
+                            for (uint32_t c = 2; c < ch; ++c) {
+                                buf[base + c] = 0.0f;
+                            }
+                        }
+                    }
+                }
+            } else {
+                auto* ch0 = static_cast<float*>(io_data->mBuffers[0].mData);
+                auto* ch1 = static_cast<float*>(io_data->mBuffers[1].mData);
+                if (ch0 != nullptr && ch1 != nullptr) {
+                    for (size_t i = 0; i < chunk; ++i) {
+                        ch0[offset + i] = stream.scratch[i].l;
+                        ch1[offset + i] = stream.scratch[i].r;
+                    }
+                }
+                for (UInt32 c = 2; c < io_data->mNumberBuffers; ++c) {
+                    auto* extra = static_cast<float*>(io_data->mBuffers[c].mData);
+                    if (extra != nullptr) {
+                        std::fill_n(extra + offset, chunk, 0.0f);
+                    }
                 }
             }
         }
         offset += chunk;
     }
 
-    if (!stream.resampler.is_started() && io_action_flags != nullptr) {
+    if (!stream.resampler.is_started() && stream.chime_pos >= stream.chime_len && io_action_flags != nullptr) {
         *io_action_flags |= kAudioUnitRenderAction_OutputIsSilence;
     }
 

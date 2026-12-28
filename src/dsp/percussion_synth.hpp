@@ -11,10 +11,19 @@ class PercussionSynth {
 public:
     PercussionSynth() noexcept;
 
-    void configure(float sample_rate) noexcept;
+    void configure(float sample_rate,
+                   float kick_freq_hz = 48.0f,
+                   float kick_decay_ms = 140.0f,
+                   float snare_freq_hz = 185.0f,
+                   float snare_decay_ms = 75.0f,
+                   float hat_decay_ms = 38.0f) noexcept;
     void reset() noexcept;
     void trigger(const PercussionFeatures& feat) noexcept;
     StereoSample process_sample() noexcept;
+
+    StereoSample last_kick() const noexcept { return last_kick_; }
+    StereoSample last_snare() const noexcept { return last_snare_; }
+    StereoSample last_hat() const noexcept { return last_hat_; }
 
 private:
     struct Biquad {
@@ -92,6 +101,12 @@ private:
 
     float sample_rate_ = kDefaultSampleRate;
     int ramp_samples_ = 36;  // 0.75 ms @ 48 kHz
+    float kick_base_freq_ = 48.0f;
+    float snare_base_freq_ = 185.0f;
+    float hat_base_decay_s_ = 0.038f;
+    StereoSample last_kick_{};
+    StereoSample last_snare_{};
+    StereoSample last_hat_{};
 
     // Fixed deterministic xorshift32 PRNG states per voice.
     uint32_t kick_rng_ = 0x13572468u;

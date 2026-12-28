@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos:
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test (Make)
+        run: make all test
+      - name: Build and test (CMake)
+        run: |
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j
+          ctest --test-dir build-cmake --output-on-failure
+      - name: Package release tarball
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist
+          cp voice-transducer LICENSE README.md dist/
+          tar -czf voice-transducer-macos-arm64.tar.gz -C dist .
+      - name: Upload macOS release artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-transducer-macos-arm64
+          path: voice-transducer-macos-arm64.tar.gz
+      - name: Attach tarball to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: voice-transducer-macos-arm64.tar.gz
+
+  linux-portable-dsp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test portable libdsp (Make)
+        run: make CXX=g++ libdsp.a test-dsp
+      - name: Build and test portable libdsp (CMake)
+        run: |
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake -j
+          ctest --test-dir build-cmake --output-on-failure
