@@ -18,7 +18,7 @@ jobs:
         run: make all test
       - name: Build and test (CMake)
         run: |
-          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release -DVT_BUILD_SHARED=ON
           cmake --build build-cmake -j
           ctest --test-dir build-cmake --output-on-failure
       - name: Build native SwiftUI app & AudioUnit v2
@@ -33,7 +33,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p dist-cli
-          cp voice-transducer vt-offline LICENSE README.md dist-cli/
+          cmake --install build-cmake --prefix dist-cli-cmake
+          mkdir -p dist-cli/lib dist-cli/include
+          cp voice-transducer vt-offline LICENSE README.md CHANGELOG.md dist-cli/
+          cp -R dist-cli-cmake/lib/* dist-cli/lib/
+          cp -R dist-cli-cmake/include/* dist-cli/include/
+          sed -e "s|^prefix=.*|prefix=/usr/local|" dist-cli-cmake/lib/pkgconfig/voice-transducer.pc > dist-cli/lib/pkgconfig/voice-transducer.pc
           tar -czf voice-transducer-macos-arm64.tar.gz -C dist-cli .
           (cd dist && zip -r -y ../VoiceTransducer-macos-arm64.app.zip VoiceTransducer.app)
           (cd dist && zip -r -y ../VoiceTransducer-AU-macos-arm64.component.zip VoiceTransducer.component)
@@ -56,14 +61,19 @@ jobs:
         run: make CXX=g++ libdsp.a vt-offline c-example test-dsp
       - name: Build and test portable libdsp + vt-offline (CMake)
         run: |
-          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release -DVT_BUILD_SHARED=ON
           cmake --build build-cmake -j
           ctest --test-dir build-cmake --output-on-failure
       - name: Package Linux offline tarball
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p dist-linux
-          cp vt-offline build/libdsp.a LICENSE README.md dist-linux/
+          cmake --install build-cmake --prefix dist-linux-cmake
+          mkdir -p dist-linux/lib dist-linux/include
+          cp vt-offline LICENSE README.md CHANGELOG.md dist-linux/
+          cp -R dist-linux-cmake/lib/* dist-linux/lib/
+          cp -R dist-linux-cmake/include/* dist-linux/include/
+          sed -e "s|^prefix=.*|prefix=/usr/local|" dist-linux-cmake/lib/pkgconfig/voice-transducer.pc > dist-linux/lib/pkgconfig/voice-transducer.pc
           tar -czf voice-transducer-linux-x86_64.tar.gz -C dist-linux .
       - name: Attach Linux artifact to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

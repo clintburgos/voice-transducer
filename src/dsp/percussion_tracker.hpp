@@ -19,6 +19,7 @@ public:
     void set_thresh_scale(float thresh_scale) noexcept;
     void set_band_thresh_scales(float kick_scale, float snare_scale, float hat_scale) noexcept;
     void set_cooldown_ms(float cooldown_ms) noexcept;
+    void set_wind_hpf_hz(float wind_hpf_hz) noexcept;
     void reset() noexcept;
     PercussionFeatures process_sample(float x) noexcept;
 

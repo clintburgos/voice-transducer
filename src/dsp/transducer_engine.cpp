@@ -69,7 +69,8 @@ void TransducerEngine::configure(const EngineConfig& cfg) noexcept {
                            cfg_.breath_bypass,
                            cfg_.sub_level,
                            cfg_.drone_hz,
-                           cfg_.drone_level);
+                           cfg_.drone_level,
+                           cfg_.drone_ratio);
     safety_mixer_.set_output_trim(cfg_.output_trim);
     safety_mixer_.reset();
 
@@ -152,10 +153,27 @@ void TransducerEngine::set_breath_bypass(bool bypass) noexcept {
     tonal_synth_.set_breath_bypass(bypass);
 }
 
-void TransducerEngine::set_drone(float drone_hz, float drone_level) noexcept {
+void TransducerEngine::set_drone(float drone_hz, float drone_level, float drone_ratio) noexcept {
     cfg_.drone_hz = (std::isfinite(drone_hz) && drone_hz >= 0.0f) ? drone_hz : 0.0f;
     cfg_.drone_level = std::isfinite(drone_level) ? clampf(drone_level, 0.0f, 1.0f) : 0.0f;
-    tonal_synth_.set_drone(cfg_.drone_hz, cfg_.drone_level);
+    cfg_.drone_ratio = std::isfinite(drone_ratio) ? clampf(drone_ratio, 1.0f, 2.0f) : 1.5f;
+    tonal_synth_.set_drone(cfg_.drone_hz, cfg_.drone_level, cfg_.drone_ratio);
+}
+
+void TransducerEngine::set_noise_gate_db(float gate_db) noexcept {
+    cfg_.noise_gate_db = std::isfinite(gate_db) ? gate_db : -96.0f;
+    gate_lin_thresh_ = (std::isfinite(cfg_.noise_gate_db) && cfg_.noise_gate_db > -90.0f)
+                           ? db_to_lin(clampf(cfg_.noise_gate_db, -90.0f, -6.0f))
+                           : 0.0f;
+    if (gate_lin_thresh_ <= 0.0f) {
+        gate_gain_ = 1.0f;
+    }
+}
+
+void TransducerEngine::set_wind_hpf_hz(float hpf_hz) noexcept {
+    cfg_.wind_hpf_hz = std::isfinite(hpf_hz) ? clampf(hpf_hz, 5.0f, 300.0f) : 5.0f;
+    perc_tracker_.set_wind_hpf_hz(cfg_.wind_hpf_hz);
+    tonal_tracker_.set_wind_hpf_hz(cfg_.wind_hpf_hz);
 }
 
 void TransducerEngine::set_perc_thresh(float global_scale, float kick_scale, float snare_scale, float hat_scale) noexcept {

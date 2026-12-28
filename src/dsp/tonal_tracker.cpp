@@ -125,6 +125,15 @@ void TonalTracker::set_voicing_d_prime_exit(float d_prime_exit) noexcept {
     voicing_d_prime_exit_ = std::isfinite(d_prime_exit) ? clampf(d_prime_exit, 0.20f, 0.65f) : 0.30f;
 }
 
+void TonalTracker::set_wind_hpf_hz(float wind_hpf_hz) noexcept {
+    wind_hpf_hz_ = std::isfinite(wind_hpf_hz) ? clampf(wind_hpf_hz, 5.0f, 300.0f) : 5.0f;
+    const float k = std::tan(kPi * wind_hpf_hz_ / sample_rate_);
+    const float denom = 1.0f + k;
+    dc_b0_ = 1.0f / denom;
+    dc_b1_ = -dc_b0_;
+    dc_a1_ = (k - 1.0f) / denom;
+}
+
 void TonalTracker::set_f0_range(float min_f0_hz, float max_f0_hz) noexcept {
     const float new_min = std::isfinite(min_f0_hz) ? clampf(min_f0_hz, 30.0f, 200.0f) : 75.0f;
     const float new_max = std::isfinite(max_f0_hz) ? clampf(max_f0_hz, std::max(200.0f, new_min + 50.0f), 2000.0f) : 800.0f;

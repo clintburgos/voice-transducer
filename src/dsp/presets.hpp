@@ -22,7 +22,7 @@ inline const std::vector<PresetInfo>& list_preset_infos() {
         {"bass",         "Sub-bass synth (40-800 Hz) with punchy low kick"},
         {"bass-sub",     "Deep sub-octave bass (35-800 Hz) allowing simultaneous kick+bass"},
         {"throat",       "Overtone/throat-bass harmonic voice (32-800 Hz, rough-pitch tolerant, overlap on)"},
-        {"scat",         "Warm tonal-only vocal synth (75-1200 Hz, drums off)"},
+        {"scat",         "Warm tonal-only vocal synth with breath-bypass (75-1200 Hz, drums off)"},
         {"keys",         "Soft warm-keys harmonic voice (75-1100 Hz) + beatbox kit"},
         {"harmonic",     "Pure harmonic overtone synth (40-1200 Hz, tonal-only, high-Q formants)"},
         {"drone",        "Warm vocal lead over continuous C3 Sa/Pa tonic drone (tonal-only)"},
@@ -158,6 +158,7 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
     }
     if (key == "scat" || key == "vocal") {
         cfg.tonal_only = true;
+        cfg.breath_bypass = true;
         cfg.max_f0_hz = 1200.0f;
         cfg.voice = SynthVoice::WarmKeys;
         cfg.breath_gain = 0.8f;

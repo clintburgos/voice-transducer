@@ -2,6 +2,7 @@
 
 #include "dsp/presets.hpp"
 #include "dsp/transducer_engine.hpp"
+#include "dsp/vt_c_api.h"
 #include "dsp/wav_io.hpp"
 
 #include <algorithm>
@@ -35,36 +36,58 @@ bool parse_u32_strict(const std::string& s, uint32_t& out) {
     return true;
 }
 
+const char* drum_label(vt::DrumClass d) noexcept {
+    switch (d) {
+        case vt::DrumClass::Kick:  return "kick";
+        case vt::DrumClass::Snare: return "snare";
+        case vt::DrumClass::HiHat: return "hat";
+        default:                   return "none";
+    }
+}
+
 void print_usage(std::ostream& os, const char* prog) {
     os << "Usage: " << prog << " --offline-in <in.wav> [--offline-out <out.wav>] [options]\n\n"
        << "Portable offline WAV/stem processor and feature extractor (Linux / Windows / macOS)\n\n"
+       << "General:\n"
+       << "  --list-presets              List presets with descriptions and exit\n"
+       << "  --version, -V               Print version string and exit\n"
+       << "  --help, -h                  Show this help message and exit\n\n"
+       << "Input, Output & Feature Export:\n"
        << "  --offline-in <in.wav>       Input WAV file (PCM16/PCM24/Float32)\n"
        << "  --offline-out <out.wav>     Output stereo Float32 WAV mix\n"
        << "  --offline-stems <prefix>    Write <prefix>_{mix,kick,snare,hat,tonal,dry}.wav\n"
        << "  --in-ch <1..N>              Select 1-based channel from multichannel WAV (default: downmix)\n"
-       << "  --dump-features <out.csv>   Export uniform-hop tracking CSV\n"
-       << "  --hop-ms <ms>               CSV uniform hop period in ms (default: 5.0)\n"
-       << "  --list-presets              List presets with descriptions and exit\n"
+       << "  --dump-features <out.csv>   Export strictly uniform-hop tracking CSV\n"
+       << "  --dump-events               Also emit extra CSV rows at drum trigger / tonal onset samples\n"
+       << "  --hop-ms <ms>               CSV uniform hop period in ms (default: 5.0)\n\n"
+       << "Presets, Modes & Mix:\n"
        << "  --preset <name>             Apply named preset (applied before explicit DSP flags)\n"
        << "  --voice <name>              saw|sub|keys|harmonic|drone\n"
        << "  --dry-mix <0..1>            Dry voice blend (default: 0.0)\n"
-       << "  --input-gain <dB>           Input trim [-24..+36] dB\n"
-       << "  --output-trim <dB>          Output trim [-24..+24] dB\n"
-       << "  --gate <dB>                 Input gate [-90..-6] dB\n"
-       << "  --hpf <hz>                  Wind/rumble HPF [5..300] Hz\n"
-       << "  --thresh <dB>               Tonal enter threshold [-80..-10] dBFS\n"
+       << "  --input-gain <dB>           Input trim [-24..+36] dB (default: 0)\n"
+       << "  --output-trim <dB>          Output trim [-24..+24] dB (default: 0)\n"
+       << "  --perc-level <0..2>         Percussion synth bus level (default: 1.0)\n"
+       << "  --tonal-level <0..2>        Tonal synth bus level (default: 1.0)\n"
+       << "  --tonal-only / --perc-only  Disable percussion or tonal path\n"
+       << "  --no-duck                   Allow tonal/bass and drums to overlap without ducking\n"
+       << "  --breath-bypass             Keep breath+formant resonators active while unvoiced\n"
+       << "  --start-bypassed            Begin in bypassed state\n"
+       << "  --bypass-mode <dry|mute>    dry=pass post-gain/gate dry, mute=silence wet output\n\n"
+       << "Tracking & Thresholds:\n"
+       << "  --gate <dB>                 Input gate [-90..-6] dB (default: off)\n"
+       << "  --hpf <hz>                  Wind/rumble HPF [5..300] Hz (default: 5)\n"
+       << "  --thresh <dB>               Tonal enter threshold [-80..-10] dBFS (default: -50)\n"
        << "  --perc-thresh <scale>       Global percussion threshold scale [0.1..4.0]\n"
        << "  --kick-thresh <scale>       Kick threshold scale [0.25..4.0]\n"
        << "  --snare-thresh <scale>      Snare threshold scale [0.25..4.0]\n"
        << "  --hat-thresh <scale>        Hi-hat threshold scale [0.25..4.0]\n"
-       << "  --perc-cooldown <ms>        Percussion retrigger cooldown [15..200] ms\n"
+       << "  --perc-cooldown <ms>        Percussion retrigger cooldown [15..200] ms (default: 35)\n"
        << "  --voicing-d-prime <0.2..0.65> CMNDF unvoicing threshold (default: 0.30)\n"
-       << "  --tonal-only / --perc-only / --no-duck / --breath-bypass\n"
-       << "  --min-f0 <hz> / --max-f0 <hz>\n"
+       << "  --min-f0 <hz> / --max-f0 <hz>\n\n"
+       << "Sound Design & Drum Tuning:\n"
        << "  --formant-shift <st> / --resonator-q <scale> / --breath <0..2> / --sub-level <0..2>\n"
        << "  --drone-hz <hz> / --drone-level <0..1>\n"
-       << "  --kick-hz / --kick-decay / --snare-hz / --snare-decay / --hat-decay\n"
-       << "  --help, -h                  Show this help\n";
+       << "  --kick-hz / --kick-decay / --snare-hz / --snare-decay / --hat-decay\n";
 }
 
 }  // namespace
@@ -76,7 +99,9 @@ int main(int argc, char* argv[]) {
     std::string csv_path;
     uint32_t in_ch = 0;
     float hop_ms = 5.0f;
+    bool dump_events = false;
     bool list_presets = false;
+    bool show_version = false;
     bool help = false;
     std::string preset_name;
     vt::EngineConfig cfg{};
@@ -119,7 +144,9 @@ int main(int argc, char* argv[]) {
         };
 
         if (arg == "--help" || arg == "-h") help = true;
+        else if (arg == "--version" || arg == "-V") show_version = true;
         else if (arg == "--list-presets") list_presets = true;
+        else if (arg == "--dump-events") dump_events = true;
         else if (arg == "--preset") { std::string skip; if (!need("--preset", skip)) return 1; }
         else if (arg == "--offline-in") { if (!need("--offline-in", in_path)) return 1; }
         else if (arg == "--offline-out") { if (!need("--offline-out", out_path)) return 1; }
@@ -146,6 +173,16 @@ int main(int argc, char* argv[]) {
             float db = 0.0f;
             if (!need_float("--output-trim", -24.0, 24.0, db)) return 1;
             cfg.output_trim = vt::db_to_lin(db);
+        }
+        else if (arg == "--perc-level") { if (!need_float("--perc-level", 0.0, 2.0, cfg.perc_level)) return 1; }
+        else if (arg == "--tonal-level") { if (!need_float("--tonal-level", 0.0, 2.0, cfg.tonal_level)) return 1; }
+        else if (arg == "--start-bypassed") cfg.bypass = true;
+        else if (arg == "--bypass-mode") {
+            std::string v;
+            if (!need("--bypass-mode", v)) return 1;
+            if (v == "dry") cfg.bypass_mode = vt::BypassMode::Dry;
+            else if (v == "mute") cfg.bypass_mode = vt::BypassMode::MuteWet;
+            else return fail("Invalid --bypass-mode '" + v + "': expected dry or mute");
         }
         else if (arg == "--gate") { if (!need_float("--gate", -90.0, -6.0, cfg.noise_gate_db)) return 1; }
         else if (arg == "--hpf") { if (!need_float("--hpf", 5.0, 300.0, cfg.wind_hpf_hz)) return 1; }
@@ -187,6 +224,10 @@ int main(int argc, char* argv[]) {
         print_usage(std::cout, argv[0]);
         return 0;
     }
+    if (show_version) {
+        std::cout << "vt-offline " << VT_VERSION_STRING << "\n";
+        return 0;
+    }
     if (list_presets) {
         for (const auto& info : vt::list_preset_infos()) {
             std::cout << std::left << std::setw(14) << info.name << " - " << info.description << "\n";
@@ -207,6 +248,11 @@ int main(int argc, char* argv[]) {
     std::string err;
     if (!vt::read_wav_channel(in_path, in_ch, in_wav, err)) {
         return fail(err);
+    }
+    if (in_ch == 0 && in_wav.channels > 2) {
+        std::cerr << "Warning: Mono-summing " << in_wav.channels
+                  << " input channels because --in-ch was omitted. Pass --in-ch <1.."
+                  << in_wav.channels << "> to isolate your vocal mic.\n";
     }
 
     cfg.sample_rate = static_cast<float>(in_wav.sample_rate);
@@ -229,7 +275,7 @@ int main(int argc, char* argv[]) {
     if (!csv_path.empty()) {
         csv.open(csv_path);
         if (!csv.is_open()) return fail("Unable to open CSV for writing: " + csv_path);
-        csv << "sample,time_s,drum,perc_vel,suppress_tonal,voiced,new_onset,f0_hz,env,accent,noisiness,f1_hz,f2_hz\n";
+        csv << "sample,time_s,is_event,drum,perc_vel,suppress_tonal,voiced,new_onset,f0_hz,d_prime_min,gate_gain,env,accent,noisiness,f1_hz,f2_hz\n";
     }
 
     const size_t hop = std::max<size_t>(1, static_cast<size_t>(std::lround(in_wav.sample_rate * (hop_ms * 0.001f))));
@@ -252,16 +298,20 @@ int main(int argc, char* argv[]) {
             else if (pf.drum == vt::DrumClass::Snare) ++snares;
             else if (pf.drum == vt::DrumClass::HiHat) ++hats;
         }
-        if (csv.is_open() && (i % hop == 0 || pf.triggered || engine.last_tonal().new_onset)) {
-            const auto& tf = engine.last_tonal();
+        const auto& tf = engine.last_tonal();
+        const bool is_event = (pf.triggered || tf.new_onset);
+        if (csv.is_open() && ((i % hop == 0) || (dump_events && is_event))) {
             csv << i << ","
                 << std::fixed << std::setprecision(5) << (static_cast<double>(i) / in_wav.sample_rate) << ","
-                << static_cast<int>(pf.triggered ? pf.drum : vt::DrumClass::None) << ","
+                << (is_event ? 1 : 0) << ","
+                << drum_label(pf.triggered ? pf.drum : vt::DrumClass::None) << ","
                 << std::setprecision(3) << (pf.triggered ? pf.velocity : 0.0f) << ","
                 << (pf.suppress_tonal ? 1 : 0) << ","
                 << (tf.voiced ? 1 : 0) << ","
                 << (tf.new_onset ? 1 : 0) << ","
                 << std::setprecision(2) << tf.f0_hz << ","
+                << std::setprecision(4) << engine.last_d_prime_min() << ","
+                << std::setprecision(3) << engine.last_gate_gain() << ","
                 << std::setprecision(4) << tf.env << ","
                 << std::setprecision(3) << tf.accent << ","
                 << tf.noisiness << ","

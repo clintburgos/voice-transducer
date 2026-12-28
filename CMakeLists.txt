@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(voice-transducer VERSION 0.3.0 LANGUAGES C CXX)
+project(voice-transducer VERSION 0.4.0 LANGUAGES C CXX)
 
 include(CMakePackageConfigHelpers)
 
@@ -10,6 +10,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(VT_BUILD_TESTS "Build pure-DSP and CLI verification executables" ON)
 option(VT_BUILD_EXAMPLES "Build C API embedding example" ON)
+option(VT_BUILD_SHARED "Build shared libdsp library for Python ctypes / FFI embedding" OFF)
 
 add_library(dsp STATIC
     src/dsp/percussion_tracker.cpp
@@ -31,6 +32,39 @@ if(MSVC)
     target_compile_options(dsp PRIVATE /O2 /W4)
 else()
     target_compile_options(dsp PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
+
+if(VT_BUILD_SHARED)
+    add_library(dsp_shared SHARED
+        src/dsp/percussion_tracker.cpp
+        src/dsp/tonal_tracker.cpp
+        src/dsp/percussion_synth.cpp
+        src/dsp/tonal_synth.cpp
+        src/dsp/safety_mixer.cpp
+        src/dsp/transducer_engine.cpp
+        src/dsp/wav_io.cpp
+        src/dsp/vt_c_api.cpp
+    )
+    target_compile_definitions(dsp_shared PRIVATE VT_BUILDING_SHARED)
+    target_include_directories(dsp_shared PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+        $<INSTALL_INTERFACE:include/voice_transducer>
+    )
+    set_target_properties(dsp_shared PROPERTIES
+        OUTPUT_NAME voice_transducer_dsp
+        VERSION ${PROJECT_VERSION}
+        SOVERSION 2
+    )
+    if(MSVC)
+        target_compile_options(dsp_shared PRIVATE /O2 /W4)
+    else()
+        target_compile_options(dsp_shared PRIVATE -O2 -Wall -Wextra -Werror)
+    endif()
+    install(TARGETS dsp_shared
+        ARCHIVE DESTINATION lib
+        LIBRARY DESTINATION lib
+        RUNTIME DESTINATION bin
+    )
 endif()
 
 add_executable(vt-offline src/offline_main.cpp)

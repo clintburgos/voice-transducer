@@ -3,6 +3,7 @@
 CXX ?= clang++
 CC ?= cc
 PREFIX ?= /usr/local
+VT_VERSION := $(shell awk '/VT_VERSION_STRING/{gsub(/"/,"",$$3); print $$3}' src/dsp/vt_c_api.h)
 CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror -MMD -MP -Isrc
 DSP_CXXFLAGS := $(CXXFLAGS) -fPIC
 FRAMEWORKS := -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreFoundation -framework CoreMIDI
@@ -58,7 +59,7 @@ ALL_TESTS := $(PURE_DSP_TESTS) $(AUDIO_TESTS)
 DEPS := $(DSP_OBJS:.o=.d) $(AUDIO_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(OFFLINE_OBJ:.o=.d) \
 	$(addsuffix .d,$(ALL_TESTS))
 
-.PHONY: all libdsp.a vt-offline c-example test test-dsp asan install install-dsp uninstall clean
+.PHONY: all libdsp.a vt-offline c-example jack-host test test-dsp asan install install-dsp uninstall clean
 
 all: voice-transducer vt-offline c-example
 
@@ -95,6 +96,12 @@ c-example: $(BUILD_DIR)/c_api_embed
 $(BUILD_DIR)/c_api_embed: examples/c_api_embed.c $(LIBDSP)
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -Wall -Wextra -Werror -Isrc $< $(LIBDSP) $(C_STDLIB) -o $@
+
+jack-host: $(BUILD_DIR)/jack_host
+
+$(BUILD_DIR)/jack_host: examples/jack_host.c $(LIBDSP)
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -Wextra -Werror -Isrc $< $(LIBDSP) -ljack $(C_STDLIB) -o $@
 
 $(PURE_DSP_TESTS): $(TEST_BUILD)/%: tests/%.cpp $(LIBDSP)
 	@mkdir -p $(dir $@)
@@ -140,7 +147,7 @@ install-dsp: $(LIBDSP) vt-offline
 	install -m 644 $(LIBDSP) $(DESTDIR)$(PREFIX)/lib/libdsp.a
 	install -m 644 src/dsp/*.h src/dsp/*.hpp $(DESTDIR)$(PREFIX)/include/voice_transducer/dsp/
 	sed -e "s|@CMAKE_INSTALL_PREFIX@|$(PREFIX)|g" \
-	    -e "s|@PROJECT_VERSION@|0.3.0|g" \
+	    -e "s|@PROJECT_VERSION@|$(VT_VERSION)|g" \
 	    -e "s|@VT_PC_STDLIB@|$(firstword $(C_STDLIB))|g" \
 	    packaging/cmake/voice-transducer.pc.in > $(DESTDIR)$(PREFIX)/lib/pkgconfig/voice-transducer.pc
 

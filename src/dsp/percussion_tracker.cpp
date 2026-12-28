@@ -119,6 +119,15 @@ void PercussionTracker::set_cooldown_ms(float cooldown_ms) noexcept {
     cooldown_total_samples_ = std::max(1, static_cast<int>(std::lround((cooldown_ms_ * 0.001f) * sample_rate_)));
 }
 
+void PercussionTracker::set_wind_hpf_hz(float wind_hpf_hz) noexcept {
+    wind_hpf_hz_ = std::isfinite(wind_hpf_hz) ? clampf(wind_hpf_hz, 5.0f, 300.0f) : 5.0f;
+    const float k = std::tan(kPi * wind_hpf_hz_ / sample_rate_);
+    const float denom = 1.0f + k;
+    dc_b0_ = 1.0f / denom;
+    dc_b1_ = -dc_b0_;
+    dc_a1_ = (k - 1.0f) / denom;
+}
+
 void PercussionTracker::reset() noexcept {
     dc_x1_ = 0.0f;
     dc_y1_ = 0.0f;

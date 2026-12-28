@@ -34,7 +34,21 @@ enum ParamId : AudioUnitParameterID {
     kParamPercMute = 13,
     kParamTonalMute = 14,
     kParamBypass = 15,
-    kParamCount = 16
+    kParamOutputTrimDb = 16,
+    kParamGateDb = 17,
+    kParamHpfHz = 18,
+    kParamDroneHz = 19,
+    kParamDroneLevel = 20,
+    kParamKickHz = 21,
+    kParamKickDecayMs = 22,
+    kParamSnareHz = 23,
+    kParamSnareDecayMs = 24,
+    kParamHatDecayMs = 25,
+    kParamMinF0 = 26,
+    kParamMaxF0 = 27,
+    kParamVoicingDPrime = 28,
+    kParamBreathGain = 29,
+    kParamCount = 30
 };
 
 struct ParamSpec {
@@ -63,6 +77,20 @@ constexpr ParamSpec kParamSpecs[kParamCount] = {
     {kParamPercMute,       "Perc Mute",        kAudioUnitParameterUnit_Boolean,           0.0f,   1.0f,   0.0f},
     {kParamTonalMute,      "Tonal Mute",       kAudioUnitParameterUnit_Boolean,           0.0f,   1.0f,   0.0f},
     {kParamBypass,         "Bypass",           kAudioUnitParameterUnit_Boolean,           0.0f,   1.0f,   0.0f},
+    {kParamOutputTrimDb,   "Output Trim",      kAudioUnitParameterUnit_Decibels,        -24.0f,  24.0f,   0.0f},
+    {kParamGateDb,         "Noise Gate",       kAudioUnitParameterUnit_Decibels,        -90.0f,  -6.0f, -90.0f},
+    {kParamHpfHz,          "Rumble HPF",       kAudioUnitParameterUnit_Hertz,             5.0f, 300.0f,   5.0f},
+    {kParamDroneHz,        "Drone Hz",         kAudioUnitParameterUnit_Hertz,            30.0f, 1000.0f, 130.81f},
+    {kParamDroneLevel,     "Drone Level",      kAudioUnitParameterUnit_LinearGain,        0.0f,   1.0f,   0.0f},
+    {kParamKickHz,         "Kick Hz",          kAudioUnitParameterUnit_Hertz,            25.0f, 120.0f,  48.0f},
+    {kParamKickDecayMs,    "Kick Decay",       kAudioUnitParameterUnit_Milliseconds,     30.0f, 600.0f, 140.0f},
+    {kParamSnareHz,        "Snare Hz",         kAudioUnitParameterUnit_Hertz,           100.0f, 400.0f, 185.0f},
+    {kParamSnareDecayMs,   "Snare Decay",      kAudioUnitParameterUnit_Milliseconds,     20.0f, 400.0f,  75.0f},
+    {kParamHatDecayMs,     "Hat Decay",        kAudioUnitParameterUnit_Milliseconds,     10.0f, 200.0f,  38.0f},
+    {kParamMinF0,          "Min F0",           kAudioUnitParameterUnit_Hertz,            30.0f, 200.0f,  75.0f},
+    {kParamMaxF0,          "Max F0",           kAudioUnitParameterUnit_Hertz,           200.0f, 2000.0f, 800.0f},
+    {kParamVoicingDPrime,  "Voicing D'",       kAudioUnitParameterUnit_Generic,           0.20f,  0.65f,  0.30f},
+    {kParamBreathGain,     "Breath Gain",      kAudioUnitParameterUnit_LinearGain,        0.0f,   2.0f,   1.0f},
 };
 
 constexpr const char* kVoiceLabels[5] = {"Saw Formant", "Sub Bass", "Warm Keys", "Harmonic", "Drone Only"};
@@ -165,6 +193,17 @@ struct VtAudioUnit {
         params[kParamResonatorQ] = cfg.resonator_q_scale;
         params[kParamBreathBypass] = cfg.breath_bypass ? 1.0f : 0.0f;
         params[kParamAllowOverlap] = cfg.allow_overlap ? 1.0f : 0.0f;
+        params[kParamDroneHz] = cfg.drone_hz > 0.0f ? cfg.drone_hz : 130.81f;
+        params[kParamDroneLevel] = cfg.drone_level;
+        params[kParamKickHz] = cfg.kick_freq_hz;
+        params[kParamKickDecayMs] = cfg.kick_decay_ms;
+        params[kParamSnareHz] = cfg.snare_freq_hz;
+        params[kParamSnareDecayMs] = cfg.snare_decay_ms;
+        params[kParamHatDecayMs] = cfg.hat_decay_ms;
+        params[kParamMinF0] = cfg.min_f0_hz;
+        params[kParamMaxF0] = cfg.max_f0_hz;
+        params[kParamVoicingDPrime] = cfg.voicing_d_prime_exit;
+        params[kParamBreathGain] = cfg.breath_gain;
     }
 
     void apply_param(AudioUnitParameterID id, AudioUnitParameterValue v) noexcept {
@@ -195,6 +234,20 @@ struct VtAudioUnit {
             case kParamPercMute:       engine.set_perc_mute(val >= 0.5f); break;
             case kParamTonalMute:      engine.set_tonal_mute(val >= 0.5f); break;
             case kParamBypass:         engine.set_bypass(val >= 0.5f); break;
+            case kParamOutputTrimDb:   engine.set_output_trim(vt::db_to_lin(val)); break;
+            case kParamGateDb:         cfg.noise_gate_db = val; engine.set_noise_gate_db(val); break;
+            case kParamHpfHz:          cfg.wind_hpf_hz = val; engine.set_wind_hpf_hz(val); break;
+            case kParamDroneHz:        cfg.drone_hz = val; engine.set_drone(val, params[kParamDroneLevel]); break;
+            case kParamDroneLevel:     cfg.drone_level = val; engine.set_drone(params[kParamDroneHz], val); break;
+            case kParamKickHz:         cfg.kick_freq_hz = val; engine.set_drum_tuning(val, params[kParamKickDecayMs], params[kParamSnareHz], params[kParamSnareDecayMs], params[kParamHatDecayMs]); break;
+            case kParamKickDecayMs:    cfg.kick_decay_ms = val; engine.set_drum_tuning(params[kParamKickHz], val, params[kParamSnareHz], params[kParamSnareDecayMs], params[kParamHatDecayMs]); break;
+            case kParamSnareHz:        cfg.snare_freq_hz = val; engine.set_drum_tuning(params[kParamKickHz], params[kParamKickDecayMs], val, params[kParamSnareDecayMs], params[kParamHatDecayMs]); break;
+            case kParamSnareDecayMs:   cfg.snare_decay_ms = val; engine.set_drum_tuning(params[kParamKickHz], params[kParamKickDecayMs], params[kParamSnareHz], val, params[kParamHatDecayMs]); break;
+            case kParamHatDecayMs:     cfg.hat_decay_ms = val; engine.set_drum_tuning(params[kParamKickHz], params[kParamKickDecayMs], params[kParamSnareHz], params[kParamSnareDecayMs], val); break;
+            case kParamMinF0:          cfg.min_f0_hz = val; engine.set_f0_range(val, params[kParamMaxF0]); break;
+            case kParamMaxF0:          cfg.max_f0_hz = val; engine.set_f0_range(params[kParamMinF0], val); break;
+            case kParamVoicingDPrime:  cfg.voicing_d_prime_exit = val; engine.set_voicing_d_prime_exit(val); break;
+            case kParamBreathGain:     cfg.breath_gain = val; engine.set_breath_gain(val); break;
             default: break;
         }
     }
@@ -577,13 +630,19 @@ OSStatus vt_set_prop(void* self, AudioUnitPropertyID id, AudioUnitScope scope,
             CFDictionaryRef dict = *static_cast<const CFDictionaryRef*>(in_data);
             if (dict && CFGetTypeID(dict) == CFDictionaryGetTypeID()) {
                 const auto* pdata = static_cast<CFDataRef>(CFDictionaryGetValue(dict, CFSTR(kAUPresetDataKey)));
-                if (pdata && CFGetTypeID(pdata) == CFDataGetTypeID() &&
-                    static_cast<size_t>(CFDataGetLength(pdata)) == sizeof(au->params)) {
-                    Float32 loaded[kParamCount]{};
-                    CFDataGetBytes(pdata, CFRangeMake(0, sizeof(loaded)), reinterpret_cast<UInt8*>(loaded));
-                    au->apply_preset_forced(loaded[0]);
-                    for (UInt32 i = 1; i < kParamCount; ++i) {
-                        au->apply_param(i, loaded[i]);
+                if (pdata && CFGetTypeID(pdata) == CFDataGetTypeID()) {
+                    const size_t len = static_cast<size_t>(CFDataGetLength(pdata));
+                    const size_t count = len / sizeof(Float32);
+                    if (len % sizeof(Float32) == 0 && count >= 16) {
+                        const size_t n = std::min<size_t>(count, kParamCount);
+                        Float32 loaded[kParamCount]{};
+                        for (UInt32 i = 0; i < kParamCount; ++i) loaded[i] = kParamSpecs[i].def_val;
+                        CFDataGetBytes(pdata, CFRangeMake(0, static_cast<CFIndex>(n * sizeof(Float32))),
+                                       reinterpret_cast<UInt8*>(loaded));
+                        au->apply_preset_forced(loaded[0]);
+                        for (UInt32 i = 1; i < kParamCount; ++i) {
+                            if (i < n) au->apply_param(i, loaded[i]);
+                        }
                     }
                 }
                 const auto* pname = static_cast<CFStringRef>(CFDictionaryGetValue(dict, CFSTR(kAUPresetNameKey)));

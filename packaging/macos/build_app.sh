@@ -5,6 +5,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="${1:-$ROOT_DIR/dist/VoiceTransducer.app}"
 BUILD_DIR="$ROOT_DIR/build/app"
+VT_VERSION="$(sed -n 's/^#define VT_VERSION_STRING "\([^"]*\)"/\1/p' "$ROOT_DIR/src/dsp/vt_c_api.h")"
+if [[ -z "$VT_VERSION" ]]; then VT_VERSION="0.4.0"; fi
 
 mkdir -p "$BUILD_DIR" "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
@@ -32,7 +34,7 @@ swiftc -O -parse-as-library \
     -framework CoreFoundation -framework CoreMIDI \
     -o "$APP_DIR/Contents/MacOS/VoiceTransducer"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -44,9 +46,9 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.clintburgos.voice-transducer</string>
     <key>CFBundleVersion</key>
-    <string>0.3.0</string>
+    <string>${VT_VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>${VT_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>VoiceTransducer</string>
     <key>CFBundlePackageType</key>

@@ -185,6 +185,21 @@ void test_cli_smoke() {
     VT_CHECK_MSG(rc_help == 0, "--help exited with %d", rc_help);
     VT_CHECK(out.find("--list-devices") != std::string::npos);
     VT_CHECK(out.find("--buffer") != std::string::npos);
+    VT_CHECK(out.find("--stem-layout") != std::string::npos);
+    VT_CHECK(out.find("--midi-only") != std::string::npos);
+
+    const int rc_ver = run_cli_capture("--version", out);
+    VT_CHECK_MSG(rc_ver == 0 && out.find("0.4.0") != std::string::npos, "--version failed: %s", out.c_str());
+
+    const int rc_midionly_err = run_cli_capture("--midi-only", out);
+    VT_CHECK_MSG(rc_midionly_err != 0 && out.find("--midi-out") != std::string::npos,
+                 "--midi-only without --midi-out should fail: %s", out.c_str());
+
+    const int rc_bad_mich = run_cli_capture("--midi-in-ch 17", out);
+    VT_CHECK_MSG(rc_bad_mich != 0, "--midi-in-ch 17 should fail");
+
+    const int rc_bad_layout = run_cli_capture("--stem-layout bad", out);
+    VT_CHECK_MSG(rc_bad_layout != 0, "--stem-layout bad should fail");
 
     const int rc_list = run_cli_capture("--list-devices", out);
     VT_CHECK_MSG(rc_list == 0, "--list-devices exited with %d", rc_list);
@@ -340,14 +355,45 @@ void test_cli_smoke() {
         if (cf) {
             char hdr[256]{};
             VT_CHECK(std::fgets(hdr, sizeof(hdr), cf) != nullptr);
-            std::fclose(cf);
             const std::string h(hdr);
             VT_CHECK_MSG(h.find("suppress_tonal") != std::string::npos &&
                          h.find("new_onset") != std::string::npos &&
-                         h.find("accent") != std::string::npos,
+                         h.find("accent") != std::string::npos &&
+                         h.find("is_event") != std::string::npos &&
+                         h.find("d_prime_min") != std::string::npos &&
+                         h.find("gate_gain") != std::string::npos,
                          "vt-offline CSV missing required columns: %s", h.c_str());
+            char line[512]{};
+            int data_rows = 0;
+            while (std::fgets(line, sizeof(line), cf) != nullptr) {
+                const long smp = std::strtol(line, nullptr, 10);
+                VT_CHECK_MSG(smp % 240 == 0, "Uniform-hop CSV leaked non-hop sample %ld", smp);
+                VT_CHECK_MSG(std::string(line).find(",none,") != std::string::npos,
+                             "CSV drum column did not use string label: %s", line);
+                ++data_rows;
+            }
+            std::fclose(cf);
+            VT_CHECK_MSG(data_rows == 18, "Expected 18 uniform-hop rows for 4096 frames / 240 hop, got %d", data_rows);
         }
     }
+    const int rc_vto_ev = run_off("--offline-in " + off_in + " --in-ch 1 --dump-features " + off_csv +
+                                  " --dump-events --hop-ms 5 --preset bass-sub", out);
+    VT_CHECK_MSG(rc_vto_ev == 0, "vt-offline --dump-events failed: %s", out.c_str());
+    {
+        FILE* cf = std::fopen(off_csv.c_str(), "r");
+        VT_CHECK(cf != nullptr);
+        if (cf) {
+            char line[512]{};
+            (void)std::fgets(line, sizeof(line), cf);  // header
+            int ev_rows = 0;
+            while (std::fgets(line, sizeof(line), cf) != nullptr) ++ev_rows;
+            std::fclose(cf);
+            VT_CHECK_MSG(ev_rows >= 18, "Expected --dump-events rows >= 18, got %d", ev_rows);
+        }
+    }
+    const int rc_vto_ver = run_off("--version", out);
+    VT_CHECK_MSG(rc_vto_ver == 0 && out.find("0.4.0") != std::string::npos,
+                 "vt-offline --version failed: %s", out.c_str());
     const int rc_vto2 = run_off("--offline-in " + off_in + " --in-ch 2 --offline-out " + off_ch2 + " --preset bass-sub", out);
     VT_CHECK_MSG(rc_vto2 == 0 && out.find("peak=0.0000") != std::string::npos,
                  "vt-offline ch2 (silent channel) was not silent: %s", out.c_str());

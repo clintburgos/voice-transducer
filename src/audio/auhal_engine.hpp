@@ -255,17 +255,25 @@ private:
     size_t fade_pos_ = 0;
 };
 
+enum class StemLayout : uint8_t {
+    Stereo12 = 0,  // 12 ch: mix L/R, kick L/R, snare L/R, hat L/R, tonal L/R, dry L/R
+    Mono6 = 1,     // 6 ch: mix, kick, snare, hat, tonal, dry
+    Compact4 = 2   // 4 ch: kick, snare, hat, tonal (mono; fits cleanly on BlackHole 3-6)
+};
+
 struct AuhalConfig {
     AudioDeviceInfo input_device;
     AudioDeviceInfo output_device;
     std::optional<AudioDeviceInfo> aux_output_device;
     bool no_primary_out = false;     // Run aux output only (avoids comb filtering with DAW monitoring)
+    bool midi_only = false;          // Run input/trackers/MIDI without requiring any audio output bus
     uint32_t buffer_frames = 64;
     double sample_rate = 48000.0;
     bool follow_clock = false;
     uint32_t in_channel_1based = 0;  // 0 = average all channels, 1..N = single channel
     uint32_t out_channel_1based = 1; // 1..N = starting stereo channel pair on primary output
-    bool stems_mode = false;         // Route mix/kick/snare/hat/tonal/dry to aux ch start..start+11
+    bool stems_mode = false;         // Route stems to aux starting at stem_start_ch_1based
+    StemLayout stem_layout = StemLayout::Stereo12;
     uint32_t stem_start_ch_1based = 1;
     bool enable_midi_events = false;
     MidiOutConfig midi_out{};
@@ -303,6 +311,7 @@ struct AuhalStats {
     float gate_gain = 1.0f;
     float gr_db = 0.0f;
     float out_rms = 0.0f;
+    float out_peak_abs = 0.0f;
     uint64_t non_finite_count = 0;
     uint64_t clipped_count = 0;
     uint64_t kick_count = 0;
@@ -334,6 +343,7 @@ public:
     bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
     bool device_lost() const noexcept { return device_lost_.load(std::memory_order_acquire); }
     bool sample_rate_changed() const noexcept { return sr_changed_.load(std::memory_order_acquire); }
+    bool is_stalled(uint32_t watchdog_ms) const noexcept;
 
     // Lock-free runtime parameter setters (safe from main/MIDI/UI thread).
     void set_bypass(bool bypass) noexcept { rt_bypass_.store(bypass, std::memory_order_relaxed); }
@@ -354,10 +364,19 @@ public:
     void set_resonator_q_scale(float q) noexcept { rt_resonator_q_.store(std::clamp(q, 0.25f, 4.0f), std::memory_order_relaxed); }
     void set_breath_gain(float g) noexcept { rt_breath_gain_.store(std::clamp(g, 0.0f, 2.0f), std::memory_order_relaxed); }
     void set_breath_bypass(bool b) noexcept { rt_breath_bypass_.store(b, std::memory_order_relaxed); }
-    void set_drone(float hz, float level) noexcept {
+    void set_drone(float hz, float level, float ratio = 1.5f) noexcept {
         rt_drone_hz_.store(std::max(0.0f, hz), std::memory_order_relaxed);
         rt_drone_level_.store(std::clamp(level, 0.0f, 1.0f), std::memory_order_relaxed);
+        rt_drone_ratio_.store(std::clamp(ratio, 1.0f, 2.0f), std::memory_order_relaxed);
         rt_drone_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void set_noise_gate_db(float gate_db) noexcept {
+        rt_gate_db_.store(std::clamp(gate_db, -96.0f, -6.0f), std::memory_order_relaxed);
+        rt_cond_gen_.fetch_add(1, std::memory_order_release);
+    }
+    void set_wind_hpf_hz(float hpf_hz) noexcept {
+        rt_hpf_hz_.store(std::clamp(hpf_hz, 5.0f, 300.0f), std::memory_order_relaxed);
+        rt_cond_gen_.fetch_add(1, std::memory_order_release);
     }
     void set_perc_thresh(float global_s, float kick_s, float snare_s, float hat_s, float cooldown_ms) noexcept {
         rt_perc_thresh_.store(std::clamp(global_s, 0.1f, 4.0f), std::memory_order_relaxed);
@@ -399,7 +418,7 @@ public:
         set_breath_gain(p.breath_gain);
         set_breath_bypass(p.breath_bypass);
         set_sub_level(p.sub_level);
-        set_drone(p.drone_hz, p.drone_level);
+        set_drone(p.drone_hz, p.drone_level, p.drone_ratio);
         set_perc_thresh(p.perc_thresh_scale, p.kick_thresh_scale, p.snare_thresh_scale, p.hat_thresh_scale, p.perc_cooldown_ms);
         set_drum_tuning(p.kick_freq_hz, p.kick_decay_ms, p.snare_freq_hz, p.snare_decay_ms, p.hat_decay_ms);
         set_tonal_thresholds_db(p.tonal_enter_db, p.tonal_exit_db, p.voicing_d_prime_exit);
@@ -429,6 +448,7 @@ private:
         uint32_t actual_frames = 0;
         size_t target_prefill = 0;
         bool stems_mode = false;
+        StemLayout stem_layout = StemLayout::Stereo12;
         size_t chime_pos = 0;
         size_t chime_len = 0;
         FilteredPiResampler resampler;
@@ -537,8 +557,14 @@ private:
 
     std::atomic<float> rt_drone_hz_{0.0f};
     std::atomic<float> rt_drone_level_{0.0f};
+    std::atomic<float> rt_drone_ratio_{1.5f};
     std::atomic<uint32_t> rt_drone_gen_{0};
     uint32_t seen_drone_gen_ = 0;
+
+    std::atomic<float> rt_gate_db_{-96.0f};
+    std::atomic<float> rt_hpf_hz_{5.0f};
+    std::atomic<uint32_t> rt_cond_gen_{0};
+    uint32_t seen_cond_gen_ = 0;
 
     std::atomic<float> rt_perc_thresh_{1.0f};
     std::atomic<float> rt_kick_thresh_{1.0f};
@@ -590,6 +616,9 @@ private:
     std::atomic<float> gate_gain_{1.0f};
     std::atomic<float> gr_db_{0.0f};
     std::atomic<float> out_rms_{0.0f};
+    std::atomic<float> out_peak_abs_{0.0f};
+    std::atomic<uint64_t> last_in_cb_ns_{0};
+    uint32_t consecutive_render_errs_ = 0;
     uint64_t rt_output_non_finite_{0};
     std::atomic<uint64_t> non_finite_count_{0};
     std::atomic<uint64_t> clipped_count_{0};

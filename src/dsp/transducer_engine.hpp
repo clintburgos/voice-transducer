@@ -37,7 +37,9 @@ public:
     void set_resonator_q_scale(float q_scale) noexcept;
     void set_breath_gain(float gain) noexcept;
     void set_breath_bypass(bool bypass) noexcept;
-    void set_drone(float drone_hz, float drone_level) noexcept;
+    void set_drone(float drone_hz, float drone_level, float drone_ratio = 1.5f) noexcept;
+    void set_noise_gate_db(float gate_db) noexcept;
+    void set_wind_hpf_hz(float hpf_hz) noexcept;
     void set_perc_thresh(float global_scale, float kick_scale, float snare_scale, float hat_scale) noexcept;
     void set_perc_cooldown_ms(float cooldown_ms) noexcept;
     void set_drum_tuning(float kick_hz, float kick_decay_ms,
@@ -57,6 +59,7 @@ public:
     float last_x_clean() const noexcept { return last_x_clean_; }
     float last_gate_gain() const noexcept { return gate_gain_; }
     float last_gr_db() const noexcept { return safety_mixer_.last_gr_db(); }
+    float last_d_prime_min() const noexcept { return tonal_tracker_.last_d_prime_min(); }
     float sample_rate() const noexcept { return cfg_.sample_rate; }
     const EngineConfig& config() const noexcept { return cfg_; }
 

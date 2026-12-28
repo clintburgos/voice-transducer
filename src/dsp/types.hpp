@@ -115,6 +115,7 @@ struct EngineConfig {
     float sub_level = 0.25f;          // -1 octave sub-sine level [0..2]
     float drone_hz = 0.0f;            // Optional Sa tonic drone frequency (0 = off)
     float drone_level = 0.0f;         // Tonic drone level [0..1]
+    float drone_ratio = 1.5f;         // Companion drone ratio (1.5 = Sa/Pa fifth, 4/3 = Sa/Ma fourth)
 
     // Percussion voice tuning.
     float kick_freq_hz = 48.0f;       // Kick base pitch [25..120]

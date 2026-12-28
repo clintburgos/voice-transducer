@@ -17,14 +17,15 @@ public:
                    bool breath_bypass = false,
                    float sub_level = 0.25f,
                    float drone_hz = 0.0f,
-                   float drone_level = 0.0f) noexcept;
+                   float drone_level = 0.0f,
+                   float drone_ratio = 1.5f) noexcept;
     void set_voice(SynthVoice voice) noexcept { voice_ = voice; }
     void set_formant_shift(float shift) noexcept;
     void set_resonator_q_scale(float q_scale) noexcept;
     void set_breath_gain(float gain) noexcept;
     void set_breath_bypass(bool bypass) noexcept { breath_bypass_ = bypass; }
     void set_sub_level(float sub_level) noexcept;
-    void set_drone(float drone_hz, float drone_level) noexcept;
+    void set_drone(float drone_hz, float drone_level, float drone_ratio = 1.5f) noexcept;
     void reset() noexcept;
     StereoSample process_sample(const TonalFeatures& feat) noexcept;
 
@@ -105,6 +106,7 @@ private:
     float sub_level_ = 0.25f;
     float drone_hz_ = 0.0f;
     float drone_level_ = 0.0f;
+    float drone_ratio_ = 1.5f;
     uint32_t rng_state_ = 0x4F1BBCDCu;
 
     float phase_ = 0.0f;

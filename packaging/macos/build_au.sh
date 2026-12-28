@@ -4,6 +4,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 COMP_DIR="${1:-$ROOT_DIR/dist/VoiceTransducer.component}"
+VT_VERSION="$(sed -n 's/^#define VT_VERSION_STRING "\([^"]*\)"/\1/p' "$ROOT_DIR/src/dsp/vt_c_api.h")"
+if [[ -z "$VT_VERSION" ]]; then VT_VERSION="0.4.0"; fi
+IFS=. read -r VT_MAJ VT_MIN VT_PAT <<< "$VT_VERSION"
+if [[ "${VT_MAJ:-0}" -eq 0 ]]; then
+    # Pre-1.0 AudioComponent convention in this repo: 0.3.0 -> 0x030000 (196608), 0.4.0 -> 0x040000 (262144).
+    VT_VER_INT=$(( (${VT_MIN:-0} << 16) | (${VT_PAT:-0} << 8) ))
+else
+    VT_VER_INT=$(( (${VT_MAJ:-0} << 16) | (${VT_MIN:-0} << 8) | ${VT_PAT:-0} ))
+fi
 
 make -C "$ROOT_DIR" libdsp.a
 
@@ -17,7 +26,7 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -bundle \
     -framework AudioToolbox -framework AudioUnit -framework CoreFoundation \
     -o "$COMP_DIR/Contents/MacOS/VoiceTransducerAU"
 
-cat > "$COMP_DIR/Contents/Info.plist" << 'EOF'
+cat > "$COMP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -27,9 +36,9 @@ cat > "$COMP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.clintburgos.voice-transducer.au</string>
     <key>CFBundleVersion</key>
-    <string>0.3.0</string>
+    <string>${VT_VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>${VT_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>VoiceTransducerAU</string>
     <key>CFBundlePackageType</key>
@@ -52,7 +61,7 @@ cat > "$COMP_DIR/Contents/Info.plist" << 'EOF'
             <key>type</key>
             <string>aufx</string>
             <key>version</key>
-            <integer>196608</integer>
+            <integer>${VT_VER_INT}</integer>
             <key>sandboxSafe</key>
             <true/>
         </dict>

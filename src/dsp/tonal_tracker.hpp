@@ -21,6 +21,8 @@ public:
     void set_thresholds_db(float enter_db, float exit_db) noexcept;
     void set_voicing_d_prime_exit(float d_prime_exit) noexcept;
     void set_f0_range(float min_f0_hz, float max_f0_hz) noexcept;
+    void set_wind_hpf_hz(float wind_hpf_hz) noexcept;
+    float last_d_prime_min() const noexcept { return d_prime_min_; }
     void reset() noexcept;
     TonalFeatures process_sample(float x, bool suppress_tonal) noexcept;
 

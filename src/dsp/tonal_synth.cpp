@@ -56,7 +56,8 @@ void TonalSynth::configure(float sample_rate,
                            bool breath_bypass,
                            float sub_level,
                            float drone_hz,
-                           float drone_level) noexcept {
+                           float drone_level,
+                           float drone_ratio) noexcept {
     sample_rate_ = std::isfinite(sample_rate) ? clampf(sample_rate, kMinSampleRate, kMaxSampleRate) : kDefaultSampleRate;
     voice_ = voice;
     formant_shift_ = std::isfinite(formant_shift) ? clampf(formant_shift, 0.5f, 2.0f) : 1.0f;
@@ -64,7 +65,7 @@ void TonalSynth::configure(float sample_rate,
     breath_gain_ = std::isfinite(breath_gain) ? clampf(breath_gain, 0.0f, 2.0f) : 1.0f;
     breath_bypass_ = breath_bypass;
     set_sub_level(sub_level);
-    set_drone(drone_hz, drone_level);
+    set_drone(drone_hz, drone_level, drone_ratio);
 
     alpha_attack_ = calc_ema_alpha(0.005f, sample_rate_);   // 5 ms attack
     alpha_release_ = calc_ema_alpha(0.025f, sample_rate_); // 25 ms release
@@ -92,11 +93,12 @@ void TonalSynth::set_sub_level(float sub_level) noexcept {
     sub_level_ = std::isfinite(sub_level) ? clampf(sub_level, 0.0f, 2.0f) : 0.25f;
 }
 
-void TonalSynth::set_drone(float drone_hz, float drone_level) noexcept {
+void TonalSynth::set_drone(float drone_hz, float drone_level, float drone_ratio) noexcept {
     drone_hz_ = (std::isfinite(drone_hz) && drone_hz > 0.0f)
                     ? clampf(drone_hz, 30.0f, 0.40f * sample_rate_)
                     : 0.0f;
     drone_level_ = std::isfinite(drone_level) ? clampf(drone_level, 0.0f, 1.0f) : 0.0f;
+    drone_ratio_ = std::isfinite(drone_ratio) ? clampf(drone_ratio, 1.0f, 2.0f) : 1.5f;
 }
 
 void TonalSynth::reset() noexcept {
@@ -142,7 +144,11 @@ StereoSample TonalSynth::process_sample(const TonalFeatures& feat) noexcept {
         sub_phase_ -= 1.0f;
     }
 
-    const float sub = sub_level_ * std::sin(kTwoPi * sub_phase_);
+    // Smoothly fade -1 octave sub-sine out below ~28 Hz so 35 Hz lip rolls avoid 17.5 Hz sub-audible rumble.
+    const float sub_hz = 0.5f * f0;
+    const float sub_t = clampf((sub_hz - 25.0f) / 7.0f, 0.0f, 1.0f);
+    const float sub_fade = sub_t * sub_t * (3.0f - 2.0f * sub_t);
+    const float sub = sub_level_ * sub_fade * std::sin(kTwoPi * sub_phase_);
     float harmonic_base = 0.0f;
     switch (voice_) {
         case SynthVoice::SawFormant: {
@@ -164,11 +170,13 @@ StereoSample TonalSynth::process_sample(const TonalFeatures& feat) noexcept {
             break;
         }
         case SynthVoice::Harmonic: {
-            const float s1 = 0.55f * std::sin(kTwoPi * phase_);
-            const float s2 = 0.35f * std::sin(kTwoPi * 2.0f * phase_);
-            const float s3 = 0.25f * std::sin(kTwoPi * 3.0f * phase_);
-            const float s4 = 0.15f * std::sin(kTwoPi * 4.0f * phase_);
-            harmonic_base = s1 + s2 + s3 + s4 + sub;
+            const float s1 = 0.30f * std::sin(kTwoPi * phase_);
+            const float s2 = 0.22f * std::sin(kTwoPi * 2.0f * phase_);
+            const float s3 = 0.16f * std::sin(kTwoPi * 3.0f * phase_);
+            const float s4 = 0.12f * std::sin(kTwoPi * 4.0f * phase_);
+            // Strong in-phase PolyBLEP saw bed ensures 45-75 Hz throat fundamentals clearly excite F1 (260-850 Hz) and F2 (650-3000 Hz).
+            const float saw_pos = (1.0f - 2.0f * phase_) + poly_blep(phase_, dt);
+            harmonic_base = s1 + s2 + s3 + s4 + 0.85f * saw_pos + sub;
             break;
         }
         case SynthVoice::DroneOnly: {
@@ -192,7 +200,9 @@ StereoSample TonalSynth::process_sample(const TonalFeatures& feat) noexcept {
     const float bp2 = svf_f2_.process_bp_0db(excitation, f2_hz, q2, sample_rate_);
 
     const float accent_gain = (1.0f + 0.35f * accent) * 1.15f;
-    const float voiced_center = (0.60f * bp1 + 0.50f * bp2 + 0.20f * harmonic_base * amp_env_) * accent_gain;
+    const float formant_boost = (voice_ == SynthVoice::Harmonic) ? 1.6f : 1.0f;
+    const float direct_weight = (voice_ == SynthVoice::Harmonic) ? 0.10f : 0.20f;
+    const float voiced_center = (0.60f * formant_boost * bp1 + 0.50f * formant_boost * bp2 + direct_weight * harmonic_base * amp_env_) * accent_gain;
     // Tiny air shimmer so unvoiced output stays dominated by F1/F2 vowel formants.
     const float whisper_air = breath_src * unvoiced_env_ * 0.03f;
     float center = voiced_center + whisper_air;
@@ -205,7 +215,7 @@ StereoSample TonalSynth::process_sample(const TonalFeatures& feat) noexcept {
         if (drone_phase_ >= 1.0f) {
             drone_phase_ -= 1.0f;
         }
-        drone_fifth_phase_ += clampf((1.5f * drone_hz_) / sample_rate_, 0.0f, 0.42f);
+        drone_fifth_phase_ += clampf((drone_ratio_ * drone_hz_) / sample_rate_, 0.0f, 0.42f);
         if (drone_fifth_phase_ >= 1.0f) {
             drone_fifth_phase_ -= 1.0f;
         }

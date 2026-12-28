@@ -335,6 +335,7 @@ void test_wav_io_and_c_api() {
     // 2. extern "C" ABI v2 full lifecycle, runtime setters, stems & preset metadata.
     VT_CHECK(vt_api_version() == VT_API_VERSION);
     VT_CHECK(vt_version() != nullptr);
+    VT_CHECK(std::string(vt_version()) == "0.4.0");
     VT_CHECK(vt_preset_count() >= 14);
     VT_CHECK(vt_preset_name(0) != nullptr && vt_preset_description(0) != nullptr);
 
@@ -397,11 +398,120 @@ void test_wav_io_and_c_api() {
     vt_destroy(eng);
 }
 
+void test_v040_dsp_regressions() {
+    constexpr float fs = 48000.0f;
+
+    // 1. scat preset enables breath_bypass by default.
+    {
+        vt::EngineConfig cfg{};
+        VT_CHECK(vt::apply_preset("scat", cfg));
+        VT_CHECK_MSG(cfg.breath_bypass, "Expected scat preset to enable breath_bypass by default");
+    }
+
+    // 2. Sub-octave (-1 oct) fade below ~28 Hz: 35 Hz lip roll (sub = 17.5 Hz) must not dump sub-audible rumble.
+    {
+        vt::TonalSynth synth;
+        synth.configure(fs, vt::SynthVoice::SubBass, 1.0f, 1.0f, 0.0f, false, 1.5f, 0.0f, 0.0f);
+        vt::TonalFeatures feat{};
+        feat.voiced = true;
+        feat.f0_hz = 35.0f;
+        feat.env = 0.6f;
+        feat.f1_hz = 500.0f;
+        feat.f2_hz = 1500.0f;
+
+        auto goertzel = [&](const std::vector<float>& x, float hz) -> float {
+            const float w = vt::kTwoPi * hz / fs;
+            const float c = 2.0f * std::cos(w);
+            double s1 = 0.0, s2 = 0.0;
+            for (float v : x) {
+                const double s0 = v + c * s1 - s2;
+                s2 = s1; s1 = s0;
+            }
+            const double re = s1 - s2 * std::cos(w);
+            const double im = s2 * std::sin(w);
+            return static_cast<float>(std::sqrt(re * re + im * im) / static_cast<double>(x.size()));
+        };
+
+        std::vector<float> buf_sub_on, buf_sub_off;
+        for (size_t i = 0; i < 16000; ++i) {
+            const auto s = synth.process_sample(feat);
+            if (i >= 4000) buf_sub_on.push_back(s.l);
+        }
+        synth.configure(fs, vt::SynthVoice::SubBass, 1.0f, 1.0f, 0.0f, false, 0.0f, 0.0f, 0.0f);
+        for (size_t i = 0; i < 16000; ++i) {
+            const auto s = synth.process_sample(feat);
+            if (i >= 4000) buf_sub_off.push_back(s.l);
+        }
+        const float mag_on = goertzel(buf_sub_on, 17.5f);
+        const float mag_off = goertzel(buf_sub_off, 17.5f);
+        std::printf("  [SubFloor 35Hz] 17.5Hz mag sub=1.5:%.6f sub=0.0:%.6f\n", mag_on, mag_off);
+        VT_CHECK_MSG(std::abs(mag_on - mag_off) < 1e-4f,
+                     "35 Hz lip roll leaked 17.5 Hz sub-octave energy (on=%.6f off=%.6f)", mag_on, mag_off);
+    }
+
+    // 3. Harmonic voice at 55 Hz must excite F1 (260-850 Hz) and F2 (650-3000 Hz) vowel resonators.
+    {
+        auto measure_f2_diff = [&](float f2_hz) -> float {
+            vt::TonalSynth synth;
+            synth.configure(fs, vt::SynthVoice::Harmonic, 1.0f, 1.6f, 0.0f, false, 0.0f, 0.0f, 0.0f);
+            vt::TonalFeatures feat{};
+            feat.voiced = true;
+            feat.f0_hz = 55.0f;
+            feat.env = 0.5f;
+            feat.f1_hz = 500.0f;
+            feat.f2_hz = f2_hz;
+            double e = 0.0, de = 0.0;
+            float prev = 0.0f;
+            for (size_t i = 0; i < 12000; ++i) {
+                const auto s = synth.process_sample(feat);
+                if (i >= 4000) {
+                    e += static_cast<double>(s.l) * s.l;
+                    const float d = s.l - prev;
+                    de += static_cast<double>(d) * d;
+                }
+                prev = s.l;
+            }
+            return (e > 1e-9) ? static_cast<float>(de / e) : 0.0f;
+        };
+        const float b_low = measure_f2_diff(820.0f);
+        const float b_high = measure_f2_diff(2290.0f);
+        std::printf("  [Harmonic 55Hz] F2 brightness oo=%.4f ee=%.4f\n", b_low, b_high);
+        VT_CHECK_MSG(b_high > b_low * 1.50f,
+                     "Harmonic voice at 55 Hz failed to excite F2 resonators (oo=%.4f ee=%.4f)", b_low, b_high);
+    }
+
+    // 4. Sa/Pa (1.5) vs Sa/Ma (4/3) drone ratio produces distinct spectra.
+    {
+        auto run_drone = [&](float ratio) -> float {
+            vt::TonalSynth synth;
+            synth.configure(fs, vt::SynthVoice::DroneOnly, 1.0f, 1.0f, 0.0f, false, 0.0f, 150.0f, 0.5f, ratio);
+            vt::TonalFeatures feat{};
+            const float target_hz = 200.0f;  // Exact 4/3 * 150 Hz = Ma
+            const float w = vt::kTwoPi * target_hz / fs;
+            const float c = 2.0f * std::cos(w);
+            double s1 = 0.0, s2 = 0.0;
+            for (size_t i = 0; i < 4800; ++i) {
+                const float v = synth.process_sample(feat).l;
+                const double s0 = v + c * s1 - s2;
+                s2 = s1; s1 = s0;
+            }
+            const double re = s1 - s2 * std::cos(w);
+            const double im = s2 * std::sin(w);
+            return static_cast<float>(std::sqrt(re * re + im * im) / 4800.0);
+        };
+        const float pa_at_ma = run_drone(1.5f);
+        const float ma_at_ma = run_drone(4.0f / 3.0f);
+        VT_CHECK_MSG(ma_at_ma > pa_at_ma * 5.0f,
+                     "Sa/Ma drone did not produce expected fourth partial (pa=%.5f ma=%.5f)", pa_at_ma, ma_at_ma);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_presets_and_range_extensions();
     test_modes_and_stems();
     test_wav_io_and_c_api();
+    test_v040_dsp_regressions();
     return vt_test::finish_tests("test_features_and_c_api");
 }
