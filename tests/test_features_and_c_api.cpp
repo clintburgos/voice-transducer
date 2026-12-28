@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -285,7 +287,8 @@ void test_modes_and_stems() {
 
 void test_wav_io_and_c_api() {
     // 1. Float32 stereo WAV write/read round-trip.
-    const std::string wav_path = "/tmp/vt_test_roundtrip.wav";
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string wav_path = (tmp_dir / "vt_test_roundtrip.wav").string();
     std::vector<vt::StereoSample> frames(1024);
     for (size_t i = 0; i < frames.size(); ++i) {
         const float v = 0.5f * std::sin(vt::kTwoPi * 440.0f * static_cast<float>(i) / 48000.0f);
@@ -309,16 +312,17 @@ void test_wav_io_and_c_api() {
 
     // 1b. Corrupt WAV claiming 1.5 GB data chunk on a 44-byte file must not OOM/crash.
     {
-        const std::string bad_wav = "/tmp/vt_test_corrupt.wav";
-        FILE* f = std::fopen(bad_wav.c_str(), "wb");
-        VT_CHECK(f != nullptr);
-        const uint8_t hdr[44] = {
-            'R','I','F','F', 0xFF,0xFF,0xFF,0x7F, 'W','A','V','E',
-            'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x80,0xBB,0,0, 0,0x77,1,0, 2,0, 16,0,
-            'd','a','t','a', 0x00,0x00,0x00,0x60
-        };
-        std::fwrite(hdr, 1, sizeof(hdr), f);
-        std::fclose(f);
+        const std::string bad_wav = (tmp_dir / "vt_test_corrupt.wav").string();
+        {
+            std::ofstream f(bad_wav, std::ios::binary);
+            VT_CHECK(f.is_open());
+            const uint8_t hdr[44] = {
+                'R','I','F','F', 0xFF,0xFF,0xFF,0x7F, 'W','A','V','E',
+                'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x80,0xBB,0,0, 0,0x77,1,0, 2,0, 16,0,
+                'd','a','t','a', 0x00,0x00,0x00,0x60
+            };
+            f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        }
         vt::WavData bad_loaded;
         std::string bad_err;
         const bool ok = vt::read_wav_mono(bad_wav, bad_loaded, bad_err);

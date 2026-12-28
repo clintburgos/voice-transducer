@@ -213,7 +213,7 @@ void TonalTracker::run_cmndf_hop() noexcept {
     }
 
     const int eff_tau_max = std::min(tau_max_, std::max(tau_min_ + 1, active_samples_ - window_size_));
-    const float* __restrict__ cur = &bp_ring_[write_pos_ + kRingCapacity - static_cast<size_t>(window_size_)];
+    const float* cur = &bp_ring_[write_pos_ + kRingCapacity - static_cast<size_t>(window_size_)];
 
     float e0_0 = 0.0f, e0_1 = 0.0f, e0_2 = 0.0f, e0_3 = 0.0f;
     int j0 = 0;
@@ -237,7 +237,7 @@ void TonalTracker::run_cmndf_hop() noexcept {
     float running_sum = 0.0f;
     cmndf_[0] = 1.0f;
     for (int tau = 1; tau <= eff_tau_max; ++tau) {
-        const float* __restrict__ lagged = cur - tau;
+        const float* lagged = cur - tau;
         const float enter_s = lagged[0];
         const float exit_s = lagged[window_size_];
         e_tau = std::max(0.0f, e_tau + enter_s * enter_s - exit_s * exit_s);

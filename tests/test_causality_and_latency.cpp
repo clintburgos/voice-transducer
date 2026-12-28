@@ -15,6 +15,19 @@
 
 namespace {
 
+inline double thread_cpu_ms_now() noexcept {
+#if defined(_WIN32)
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+#else
+    struct timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) * 1000.0 +
+           static_cast<double>(ts.tv_nsec) * 1e-6;
+#endif
+}
+
 std::vector<float> run_engine_copy(const std::vector<float>& input, float fs, float dry_mix) {
     vt::TransducerEngine engine;
     engine.configure(vt::EngineConfig{fs, dry_mix});
@@ -160,16 +173,13 @@ void test_10s_live_rate_benchmark() {
     double max_wall_ms = 0.0;
     for (size_t b = 0; b < num_blocks; ++b) {
         const float* in_ptr = input.data() + b * block_frames;
-        struct timespec c0{}, c1{};
         const auto w0 = std::chrono::steady_clock::now();
-        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+        const double c0_ms = thread_cpu_ms_now();
         engine.process_block(in_ptr, block_out.data(), block_frames);
-        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+        const double c1_ms = thread_cpu_ms_now();
         const auto w1 = std::chrono::steady_clock::now();
 
-        const double cpu_ms =
-            static_cast<double>(c1.tv_sec - c0.tv_sec) * 1000.0 +
-            static_cast<double>(c1.tv_nsec - c0.tv_nsec) * 1e-6;
+        const double cpu_ms = c1_ms - c0_ms;
         const double wall_ms =
             std::chrono::duration<double, std::milli>(w1 - w0).count();
 
@@ -185,12 +195,20 @@ void test_10s_live_rate_benchmark() {
     const double p99_cpu_ms = block_cpu_ms[static_cast<size_t>(0.99 * num_blocks)];
     const double p999_cpu_ms = block_cpu_ms[static_cast<size_t>(0.999 * num_blocks)];
 
+#if defined(_WIN32)
+    std::printf("  [Benchmark 10s @ 48kHz/64f WALL] avg=%.4f ms, p50=%.4f ms, p99=%.4f ms, p99.9=%.4f ms, max=%.4f ms (wall_max=%.4f ms)\n",
+                avg_cpu_ms, p50_cpu_ms, p99_cpu_ms, p999_cpu_ms, max_cpu_ms, max_wall_ms);
+#else
     std::printf("  [Benchmark 10s @ 48kHz/64f CPU] avg=%.4f ms, p50=%.4f ms, p99=%.4f ms, p99.9=%.4f ms, max=%.4f ms (wall_max=%.4f ms)\n",
                 avg_cpu_ms, p50_cpu_ms, p99_cpu_ms, p999_cpu_ms, max_cpu_ms, max_wall_ms);
+#endif
 
     VT_CHECK_MSG(avg_cpu_ms < 0.50, "average block CPU time %.4f ms exceeds << 1.33 ms", avg_cpu_ms);
     VT_CHECK_MSG(p999_cpu_ms < 1.333, "p99.9 block CPU time %.4f ms exceeds 1.333 ms period", p999_cpu_ms);
+#if !defined(_WIN32)
+    // Only assert single-block max when measuring thread CPU time; steady_clock wall time includes OS preemption spikes.
     VT_CHECK_MSG(max_cpu_ms < 15.0, "max block CPU time %.4f ms exceeds 15 ms ceiling", max_cpu_ms);
+#endif
     VT_CHECK(engine.safety_metrics().non_finite_count == 0);
 }
 

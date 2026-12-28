@@ -9,6 +9,18 @@
 namespace vt {
 namespace {
 
+FILE* open_file(const char* path, const char* mode) {
+#if defined(_MSC_VER)
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, mode) != 0) {
+        return nullptr;
+    }
+    return f;
+#else
+    return std::fopen(path, mode);
+#endif
+}
+
 uint16_t read_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
@@ -60,7 +72,7 @@ void write_wav_header_f32_stereo(FILE* f, uint32_t sample_rate, uint32_t data_by
 
 bool read_wav_channel(const std::string& path, uint32_t channel_1based, WavData& out, std::string& err_msg) {
     out = WavData{};
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = open_file(path.c_str(), "rb");
     if (f == nullptr) {
         err_msg = "Unable to open input WAV file: " + path;
         return false;
@@ -236,7 +248,7 @@ WavStreamWriter::~WavStreamWriter() {
 
 bool WavStreamWriter::open(const std::string& path, uint32_t sample_rate, std::string& err_msg) {
     close();
-    file_ = std::fopen(path.c_str(), "wb");
+    file_ = open_file(path.c_str(), "wb");
     if (file_ == nullptr) {
         err_msg = "Unable to open output WAV file for writing: " + path;
         return false;
