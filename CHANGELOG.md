@@ -2,6 +2,33 @@
 
 All notable changes to `voice-transducer` are documented in this file.
 
+## [1.1.0] - 2026-12-28
+
+### Added
+- **3-mode native SwiftUI UI (`Simple | Vocal Coach | Studio Pro`)** in `VoiceTransducer.app`:
+  - `Simple` (default): clean jargon-free layout with `Mic`, `Headphones`, `Preset` + plain-English subtitle, prominent 1-click `Calibrate Mic & Room`, `Mic Volume`, `Voice Blend`, `Bypass`, non-blocking **Instant Record WAV** (auto-saving timestamped takes into `~/Music/VoiceTransducer/` with `Play Take` and `Save As...`), and clean Pitch & Drum indicators.
+  - `Vocal Coach` (inline full-window view, no modal sheet): resizable across-the-desk Note + Cents tuner, `PitchTraceView` dynamically scaled to `max_f0_hz` (up to `1400+ Hz` with `C6`/`F6` refs), selectable `Bass | Tenor | Alto | Soprano` vowel target boxes, and inline Preset, Dry Mix, Reference Drone, Breath Drill, and Record/Play controls.
+  - `Studio Pro`: full `RAW/IN/OUT/GR` meters, `Lock Timbre` + `Lock Cal` toggles across preset switches, typed `Drone Hz` field + Drone bus independent of `Mute T`, full `Perc Thresh (0.1..4.0)` range, dedicated **2 ms MIDI drain thread** in `vt_host_shim.cpp`, and full MIDI drum note numbers (`kick/snare/hat`), drum/tonal channels, and `retrigger_semitones` (`0.5..12 st`).
+- **VST3 MIDI Event output bus (`kMediaEvent` / `IEventList`)** in `VoiceTransducer.vst3` emitting sample-accurate drum `kNoteOnEvent`/`kNoteOffEvent` triggers inside `process()`, verified in `test_vst3_host`.
+- **`stereo6_3to8` stem layout** packing stereo Kick, Snare+Hat, and Tonal stems onto BlackHole channels `3–8` (auto-defaults `--stem-start-ch 3`).
+- **Batch `vt-offline` mode**: `--offline-dir <in_dir> --offline-out-dir <out_dir>` and `--json` summary output.
+- **Headless reliability**: `--watchdog-ms` auto-defaults to `2000` when `--wait-for-device` or `--fail-fast` is set, `--save-only` exits cleanly after `--save-profile`, and `--record` cleanly reopens with a timestamped warning across sample-rate resets.
+- **C ABI parity**: appended `drone_ratio` to `vt_config_t` (preserving `struct_size` ABI compatibility), added `vt_set_drone_ratio` and `vt_process_block_stems`.
+- **Packaging & CLI**: `make bundles` target, Universal `voice-transducer` and `vt-offline` installed to `/usr/local/bin/` in `.pkg` and placed in `CLI Tools/` inside `.dmg` (with VST3/AU in `Audio Plugins (VST3 & AU)/`), and Universal `voice-transducer-macos-universal.tar.gz` release archive.
+
+### Changed
+- Zero version drift at **`1.1.0`** across CMake, C ABI, Makefile, scripts, AUv2 (`0x01010000` / `16842752`), VST3, `.pkg`/`.dmg`, CI, and docs.
+- `bass-sub` `perc_cooldown_ms` lowered from `55.0 ms` to `28.0 ms` for tight double-kick and hat-roll tracking.
+- Ambient room calibration (CLI + GUI) now estimates peak impulse ratio and recommends/applies `perc_thresh_scale`.
+- Drone oscillator bus runs independently of `Mute T` so practice drones stay audible while muting the vocal synth.
+- `README.md` adds dedicated Windows 11 and Linux setup sections and removes `--exact` from `--in "Scarlett"` examples.
+
+## [1.0.1] - 2026-12-28
+- Fixed Windows MSVC `NOMINMAX` macro conflict in `test_vst3_host.cpp`.
+
+## [1.0.0] - 2026-12-28
+- Zero-dependency multi-out `VoiceTransducer.vst3` (macOS/Windows/Linux), Linux ALSA live host, Universal macOS 13+ bundles, smart ch-1 input default, and fast sub-70 Hz pitch lock.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -189,11 +190,33 @@ void test_cli_smoke() {
     VT_CHECK(out.find("--midi-only") != std::string::npos);
 
     const int rc_ver = run_cli_capture("--version", out);
-    VT_CHECK_MSG(rc_ver == 0 && out.find("1.0.0") != std::string::npos, "--version failed: %s", out.c_str());
+    VT_CHECK_MSG(rc_ver == 0 && out.find("1.1.0") != std::string::npos, "--version failed: %s", out.c_str());
 
     const int rc_s8 = run_cli_capture("--stem-layout stereo8 --lock-timbre --hop-ms 10 --bypass-note 60 --in-ch all --in __nonexistent_device__", out);
     VT_CHECK_MSG(rc_s8 != 0 && out.find("Unable to resolve input device") != std::string::npos,
-                 "v1.0.0 flags (stereo8/lock-timbre/hop-ms/bypass-note/in-ch all) failed parsing: %s", out.c_str());
+                 "v1.1.0 flags (stereo8/lock-timbre/hop-ms/bypass-note/in-ch all) failed parsing: %s", out.c_str());
+
+    const int rc_s6 = run_cli_capture("--stem-layout stereo6_3to8 --in __nonexistent_device__", out);
+    VT_CHECK_MSG(rc_s6 != 0 && out.find("Unable to resolve input device") != std::string::npos,
+                 "stereo6_3to8 failed parsing: %s", out.c_str());
+
+    const int rc_save_only = run_cli_capture("--save-profile vt_test_save_only_tmp --save-only", out);
+    VT_CHECK_MSG(rc_save_only == 0 && out.find("Saved profile") != std::string::npos,
+                 "--save-profile --save-only failed: %s", out.c_str());
+    const int rc_prof_defaults = run_cli_capture("--profile vt_test_save_only_tmp --wait-for-device --stem-layout stereo6_3to8 --save-profile vt_test_save_only_tmp2 --save-only", out);
+    VT_CHECK_MSG(rc_prof_defaults == 0, "--profile + --wait-for-device + stereo6_3to8 failed: %s", out.c_str());
+    if (const char* home = std::getenv("HOME")) {
+        const std::string p1 = std::string(home) + "/.config/voice-transducer/vt_test_save_only_tmp.cfg";
+        const std::string p2 = std::string(home) + "/.config/voice-transducer/vt_test_save_only_tmp2.cfg";
+        std::ifstream ifs(p2);
+        std::string cfg_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        VT_CHECK_MSG(cfg_txt.find("watchdog_ms=2000") != std::string::npos,
+                     "Default profile suppressed watchdog_ms=2000 under --wait-for-device:\n%s", cfg_txt.c_str());
+        VT_CHECK_MSG(cfg_txt.find("stem_start_ch=3") != std::string::npos,
+                     "Default profile suppressed stem_start_ch=3 under stereo6_3to8:\n%s", cfg_txt.c_str());
+        std::remove(p1.c_str());
+        std::remove(p2.c_str());
+    }
 
     const int rc_midionly_err = run_cli_capture("--midi-only", out);
     VT_CHECK_MSG(rc_midionly_err != 0 && out.find("--midi-out") != std::string::npos,
@@ -396,8 +419,19 @@ void test_cli_smoke() {
         }
     }
     const int rc_vto_ver = run_off("--version", out);
-    VT_CHECK_MSG(rc_vto_ver == 0 && out.find("1.0.0") != std::string::npos,
+    VT_CHECK_MSG(rc_vto_ver == 0 && out.find("1.1.0") != std::string::npos,
                  "vt-offline --version failed: %s", out.c_str());
+    // Verify batch --offline-dir / --offline-out-dir / --json.
+    const std::string batch_in = "/tmp/vt_batch_in_test";
+    const std::string batch_out = "/tmp/vt_batch_out_test";
+    (void)std::system(("rm -rf " + batch_in + " " + batch_out + " && mkdir -p " + batch_in).c_str());
+    VT_CHECK(std::system(("cp " + off_in + " " + batch_in + "/take_a.wav").c_str()) == 0);
+    const int rc_batch = run_off("--offline-dir " + batch_in + " --offline-out-dir " + batch_out + " --json --preset bass-sub", out);
+    VT_CHECK_MSG(rc_batch == 0 && out.find("\"ok\": 1") != std::string::npos && out.find("\"count\": 1") != std::string::npos,
+                 "vt-offline batch --json failed (rc=%d): %s", rc_batch, out.c_str());
+    const int rc_batch_stems = run_off("--offline-dir " + batch_in + " --offline-out-dir " + batch_out + " --offline-stems /tmp/vt_bad", out);
+    VT_CHECK_MSG(rc_batch_stems != 0, "vt-offline batch should reject --offline-stems instead of ignoring it");
+    (void)std::system(("rm -rf " + batch_in + " " + batch_out).c_str());
     const int rc_vto2 = run_off("--offline-in " + off_in + " --in-ch 2 --offline-out " + off_ch2 + " --preset bass-sub", out);
     VT_CHECK_MSG(rc_vto2 == 0 && out.find("peak=0.0000") != std::string::npos,
                  "vt-offline ch2 (silent channel) was not silent: %s", out.c_str());

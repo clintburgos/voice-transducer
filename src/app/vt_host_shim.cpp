@@ -35,6 +35,8 @@ struct vt_host {
     vt::EngineConfig active_cfg{};
     std::atomic<bool> recording{false};
     std::atomic<bool> midi_out_active{false};
+    std::atomic<bool> midi_thread_stop{false};
+    std::thread midi_thread;
     std::atomic<bool> live_bypass{false};
     std::atomic<bool> prev_pedal_high{false};
     std::atomic<int> active_preset_idx{-1};
@@ -402,15 +404,23 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
     cfg.follow_clock = (opts->sample_rate <= 0.0);
     cfg.sample_rate = (opts->sample_rate > 0.0) ? opts->sample_rate : 48000.0;
     cfg.stems_mode = (opts->stems_mode != 0);
-    cfg.stem_layout = (opts->stem_layout == 3)
-                          ? vt::StemLayout::Stereo8
-                          : ((opts->stem_layout == 2)
-                                 ? vt::StemLayout::Compact4
-                                 : ((opts->stem_layout == 1) ? vt::StemLayout::Mono6 : vt::StemLayout::Stereo12));
+    cfg.stem_layout = (opts->stem_layout == 4)
+                          ? vt::StemLayout::Stereo6_3to8
+                          : ((opts->stem_layout == 3)
+                                 ? vt::StemLayout::Stereo8
+                                 : ((opts->stem_layout == 2)
+                                        ? vt::StemLayout::Compact4
+                                        : ((opts->stem_layout == 1) ? vt::StemLayout::Mono6 : vt::StemLayout::Stereo12)));
     cfg.stem_start_ch_1based = (opts->stem_start_ch_1based >= 1) ? opts->stem_start_ch_1based : 1;
     cfg.dry_mix = start_cfg.dry_mix;
     cfg.dsp_config = start_cfg;
     cfg.enable_midi_events = want_midi_out;
+    cfg.midi_out.drum_channel = static_cast<uint8_t>((opts->midi_drum_ch >= 1 && opts->midi_drum_ch <= 16) ? (opts->midi_drum_ch - 1) : 0);
+    cfg.midi_out.tonal_channel = static_cast<uint8_t>((opts->midi_tonal_ch >= 1 && opts->midi_tonal_ch <= 16) ? (opts->midi_tonal_ch - 1) : 0);
+    cfg.midi_out.kick_note = static_cast<uint8_t>((opts->midi_kick_note >= 1 && opts->midi_kick_note <= 127) ? opts->midi_kick_note : 36);
+    cfg.midi_out.snare_note = static_cast<uint8_t>((opts->midi_snare_note >= 1 && opts->midi_snare_note <= 127) ? opts->midi_snare_note : 38);
+    cfg.midi_out.hat_note = static_cast<uint8_t>((opts->midi_hat_note >= 1 && opts->midi_hat_note <= 127) ? opts->midi_hat_note : 42);
+    cfg.midi_out.retrigger_semitones = (opts->midi_retrigger_st >= 0.5f && opts->midi_retrigger_st <= 12.0f) ? opts->midi_retrigger_st : 2.0f;
     cfg.enable_record_ring = true;
 
     std::string err;
@@ -419,6 +429,24 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
         host->midi_out_active.store(false, std::memory_order_relaxed);
         copy_str(err_buf, err_cap, err);
         return 0;
+    }
+
+    // Start dedicated 2 ms MIDI drain thread (never wait on 50 ms UI timer).
+    host->midi_thread_stop.store(true, std::memory_order_relaxed);
+    if (host->midi_thread.joinable()) host->midi_thread.join();
+    if (want_midi_out) {
+        host->midi_thread_stop.store(false, std::memory_order_relaxed);
+        host->midi_thread = std::thread([host]() {
+            vt::MidiEvent local_buf[256];
+            while (!host->midi_thread_stop.load(std::memory_order_relaxed)) {
+                size_t n = host->engine.drain_midi_events(local_buf, 256);
+                while (n > 0) {
+                    host->midi.send_batch(local_buf, n);
+                    n = host->engine.drain_midi_events(local_buf, 256);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
     }
 
     if (opts->record_wav_path != nullptr && opts->record_wav_path[0] != '\0') {
@@ -433,6 +461,10 @@ int vt_host_start(vt_host_t* host, const vt_host_start_opts_t* opts, char* err_b
 void vt_host_stop(vt_host_t* host) {
     if (host == nullptr) return;
     host->engine.stop();
+    host->midi_thread_stop.store(true, std::memory_order_relaxed);
+    if (host->midi_thread.joinable()) {
+        host->midi_thread.join();
+    }
     if (host->midi_out_active.load(std::memory_order_relaxed)) {
         const size_t n = host->engine.drain_midi_events(host->midi_buf.data(), host->midi_buf.size());
         if (n > 0) host->midi.send_batch(host->midi_buf.data(), n);
@@ -451,10 +483,7 @@ void vt_host_stop(vt_host_t* host) {
 
 void vt_host_poll(vt_host_t* host) {
     if (host == nullptr) return;
-    if (host->midi_out_active.load(std::memory_order_relaxed)) {
-        const size_t n_midi = host->engine.drain_midi_events(host->midi_buf.data(), host->midi_buf.size());
-        if (n_midi > 0) host->midi.send_batch(host->midi_buf.data(), n_midi);
-    }
+    // MIDI events are drained on the dedicated 2 ms midi_thread when running.
     std::lock_guard<std::mutex> lk(host->rec_mu);
     size_t n = host->engine.drain_record_samples(host->rec_buf.data(), host->rec_buf.size());
     while (n > 0) {
@@ -798,6 +827,7 @@ int vt_host_calibrate_room(uint32_t in_device_id,
                            float* out_gate_db,
                            float* out_hpf_hz,
                            float* out_thresh_db,
+                           float* out_perc_thresh,
                            char* err_buf,
                            size_t err_cap) {
     const auto devs = vt::enumerate_devices();
@@ -842,11 +872,17 @@ int vt_host_calibrate_room(uint32_t in_device_id,
     }
     engine.stop();
 
-    const float avg_db = vt::lin_to_db(count > 0 ? static_cast<float>(rms_sum / count) : 0.0f);
+    const float avg_rms = count > 0 ? static_cast<float>(rms_sum / count) : 0.0f;
+    const float avg_db = vt::lin_to_db(avg_rms);
     const float peak_db = vt::lin_to_db(peak_max);
+    const float impulse_ratio = (avg_rms > 1e-6f) ? (peak_max / avg_rms) : 1.0f;
+    const float ratio_term = (impulse_ratio > 4.0f) ? (1.0f + 0.08f * (impulse_ratio - 4.0f)) : 1.0f;
+    const float floor_term = (peak_db > -36.0f) ? (1.0f + 0.04f * (peak_db + 36.0f)) : 1.0f;
+    const float rec_perc = std::clamp(std::round(std::max(ratio_term, floor_term) * 20.0f) / 20.0f, 0.5f, 3.0f);
     if (out_gate_db) *out_gate_db = std::clamp(std::ceil(peak_db + 4.0f), -80.0f, -18.0f);
     if (out_thresh_db) *out_thresh_db = std::clamp(std::ceil(avg_db + 10.0f), -70.0f, -20.0f);
     if (out_hpf_hz) *out_hpf_hz = (avg_db > -55.0f) ? 80.0f : 40.0f;
+    if (out_perc_thresh) *out_perc_thresh = rec_perc;
     return 1;
 }
 
@@ -891,7 +927,7 @@ int vt_host_save_profile(const char* name, const vt_profile_state_t* state, char
         << "in_ch=" << state->in_ch << "\n"
         << "out_ch=" << (state->out_ch ? state->out_ch : 1) << "\n"
         << "stem_start_ch=" << (state->stem_start_ch ? state->stem_start_ch : 1) << "\n"
-        << "stem_layout=" << (state->stem_layout == 3 ? "stereo8" : (state->stem_layout == 2 ? "compact4" : (state->stem_layout == 1 ? "mono6" : "stereo12"))) << "\n"
+        << "stem_layout=" << (state->stem_layout == 4 ? "stereo6_3to8" : (state->stem_layout == 3 ? "stereo8" : (state->stem_layout == 2 ? "compact4" : (state->stem_layout == 1 ? "mono6" : "stereo12")))) << "\n"
         << "buffer=" << (state->buffer_frames ? state->buffer_frames : 64) << "\n"
         << "sr=" << (state->sample_rate > 0 ? state->sample_rate : 48000.0) << "\n"
         << "follow_clock=" << (state->sample_rate <= 0 ? 1 : 0) << "\n"
@@ -935,6 +971,12 @@ int vt_host_save_profile(const char* name, const vt_profile_state_t* state, char
         << "midi_out=" << state->midi_out << "\n"
         << "midi_in=" << state->midi_in << "\n"
         << "midi_in_ch=" << (state->midi_in_ch ? std::to_string(state->midi_in_ch) : "all") << "\n"
+        << "midi_drum_ch=" << (state->midi_drum_ch ? state->midi_drum_ch : 1) << "\n"
+        << "midi_tonal_ch=" << (state->midi_tonal_ch ? state->midi_tonal_ch : 1) << "\n"
+        << "midi_kick=" << (state->midi_kick_note ? state->midi_kick_note : 36) << "\n"
+        << "midi_snare=" << (state->midi_snare_note ? state->midi_snare_note : 38) << "\n"
+        << "midi_hat=" << (state->midi_hat_note ? state->midi_hat_note : 42) << "\n"
+        << "midi_retrigger_st=" << (state->midi_retrigger_st >= 0.5f ? state->midi_retrigger_st : 2.0f) << "\n"
         << "bypass_cc=" << state->bypass_cc << "\n"
         << "bypass_cc_mode=" << (state->bypass_cc_toggle ? "toggle" : "hold") << "\n"
         << "bypass_note=" << state->bypass_note << "\n"
@@ -969,6 +1011,12 @@ int vt_host_load_profile(const char* name, vt_profile_state_t* state, char* err_
     state->sample_rate = 0.0;
     state->require_headphones = 1;
     state->midi_in_ch = 0;
+    state->midi_drum_ch = 1;
+    state->midi_tonal_ch = 1;
+    state->midi_kick_note = 36;
+    state->midi_snare_note = 38;
+    state->midi_hat_note = 42;
+    state->midi_retrigger_st = 2.0f;
     state->bypass_cc = 64;
     state->bypass_cc_toggle = 1;
     state->bypass_note = 200;
@@ -1016,7 +1064,7 @@ int vt_host_load_profile(const char* name, vt_profile_state_t* state, char* err_
         }
         else if (k == "out_ch" && parse_u32_val(v, u) && u >= 1) state->out_ch = u;
         else if (k == "stem_start_ch" && parse_u32_val(v, u) && u >= 1) state->stem_start_ch = u;
-        else if (k == "stem_layout") state->stem_layout = (v == "stereo8") ? 3 : ((v == "compact4") ? 2 : (v == "mono6" ? 1 : 0));
+        else if (k == "stem_layout") state->stem_layout = (v == "stereo6_3to8") ? 4 : ((v == "stereo8") ? 3 : ((v == "compact4") ? 2 : (v == "mono6" ? 1 : 0)));
         else if (k == "buffer" && parse_u32_val(v, u)) state->buffer_frames = u;
         else if (k == "sr" && parse_double_val(v, d)) state->sample_rate = d;
         else if (k == "follow_clock") follow_clock = (v == "1");
@@ -1062,6 +1110,12 @@ int vt_host_load_profile(const char* name, vt_profile_state_t* state, char* err_
             if (v == "all" || v == "0") state->midi_in_ch = 0;
             else if (parse_u32_val(v, u) && u >= 1 && u <= 16) state->midi_in_ch = u;
         }
+        else if (k == "midi_drum_ch" && parse_u32_val(v, u) && u >= 1 && u <= 16) state->midi_drum_ch = u;
+        else if (k == "midi_tonal_ch" && parse_u32_val(v, u) && u >= 1 && u <= 16) state->midi_tonal_ch = u;
+        else if (k == "midi_kick" && parse_u32_val(v, u) && u >= 1 && u <= 127) state->midi_kick_note = u;
+        else if (k == "midi_snare" && parse_u32_val(v, u) && u >= 1 && u <= 127) state->midi_snare_note = u;
+        else if (k == "midi_hat" && parse_u32_val(v, u) && u >= 1 && u <= 127) state->midi_hat_note = u;
+        else if (k == "midi_retrigger_st" && parse_double_val(v, d)) state->midi_retrigger_st = vt::clampf(static_cast<float>(d), 0.5f, 12.0f);
         else if (k == "bypass_cc" && parse_u32_val(v, u) && u <= 127) state->bypass_cc = u;
         else if (k == "bypass_cc_mode") state->bypass_cc_toggle = (v != "hold") ? 1 : 0;
         else if (k == "bypass_note" && parse_u32_val(v, u) && u <= 127) state->bypass_note = u;

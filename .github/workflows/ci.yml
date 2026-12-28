@@ -39,6 +39,7 @@ jobs:
       - name: Build Universal .pkg & .dmg (with optional notarization)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
+          VT_CODESIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID || '-' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -59,13 +60,15 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p dist-cli/bin dist-cli/lib/pkgconfig dist-cli/include
-          cmake --install build-cmake --prefix dist-cli-cmake
-          cp voice-transducer vt-offline dist-cli/bin/
-          cp voice-transducer vt-offline LICENSE README.md CHANGELOG.md dist-cli/
+          cmake -B build-cmake-univ -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 -DVT_BUILD_SHARED=ON
+          cmake --build build-cmake-univ -j
+          cmake --install build-cmake-univ --prefix dist-cli-cmake
+          cp dist/voice-transducer dist/vt-offline dist-cli/bin/
+          cp dist/voice-transducer dist/vt-offline LICENSE README.md CHANGELOG.md dist-cli/
           cp -R dist-cli-cmake/lib/* dist-cli/lib/
           cp -R dist-cli-cmake/include/* dist-cli/include/
           sed -e "s|^prefix=.*|prefix=/usr/local|" dist-cli-cmake/lib/pkgconfig/voice-transducer.pc > dist-cli/lib/pkgconfig/voice-transducer.pc
-          tar -czf voice-transducer-macos-arm64.tar.gz -C dist-cli .
+          tar -czf voice-transducer-macos-universal.tar.gz -C dist-cli .
           (cd dist && zip -r -y ../VoiceTransducer-macos-universal.app.zip VoiceTransducer.app)
           (cd dist && zip -r -y ../VoiceTransducer-AU-macos-universal.component.zip VoiceTransducer.component)
           (cd dist && zip -r -y ../VoiceTransducer-VST3-macos-universal.vst3.zip VoiceTransducer.vst3)
@@ -74,7 +77,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            voice-transducer-macos-arm64.tar.gz
+            voice-transducer-macos-universal.tar.gz
             VoiceTransducer-macos-universal.app.zip
             VoiceTransducer-AU-macos-universal.component.zip
             VoiceTransducer-VST3-macos-universal.vst3.zip

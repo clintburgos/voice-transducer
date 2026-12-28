@@ -51,6 +51,7 @@ vt_config_t from_cpp(const vt::EngineConfig& c) {
     out.bypass_mode = static_cast<int>(c.bypass_mode);
     out.perc_mute = c.perc_mute ? 1 : 0;
     out.tonal_mute = c.tonal_mute ? 1 : 0;
+    out.drone_ratio = c.drone_ratio;
     return out;
 }
 
@@ -103,6 +104,7 @@ vt::EngineConfig to_cpp(const vt_config_t* src) {
     out.bypass_mode = (c.bypass_mode == 1) ? vt::BypassMode::MuteWet : vt::BypassMode::Dry;
     out.perc_mute = (c.perc_mute != 0);
     out.tonal_mute = (c.tonal_mute != 0);
+    out.drone_ratio = c.drone_ratio;
     return out;
 }
 
@@ -216,6 +218,16 @@ void vt_process_sample_stems(vt_engine_t* engine, float mono_in, vt_stems_t* ste
     }
 }
 
+void vt_process_block_stems(vt_engine_t* engine, const float* mono_in, vt_stems_t* stems_out, size_t frames) {
+    if (engine == nullptr || stems_out == nullptr || frames == 0) {
+        return;
+    }
+    for (size_t i = 0; i < frames; ++i) {
+        const float x = (mono_in != nullptr) ? mono_in[i] : 0.0f;
+        vt_process_sample_stems(engine, x, &stems_out[i]);
+    }
+}
+
 void vt_process_block(vt_engine_t* engine, const float* mono_in, float* stereo_interleaved_out, size_t frames) {
     if (engine == nullptr) {
         return;
@@ -284,7 +296,16 @@ void vt_set_breath_bypass(vt_engine_t* engine, int enabled) {
 }
 
 void vt_set_drone(vt_engine_t* engine, float drone_hz, float drone_level) {
-    if (engine != nullptr) engine->impl.set_drone(drone_hz, drone_level);
+    if (engine != nullptr) {
+        const float ratio = engine->impl.config().drone_ratio;
+        engine->impl.set_drone(drone_hz, drone_level, ratio);
+    }
+}
+
+void vt_set_drone_ratio(vt_engine_t* engine, float drone_ratio) {
+    if (engine != nullptr) {
+        engine->impl.set_drone_ratio(drone_ratio);
+    }
 }
 
 void vt_set_perc_thresh(vt_engine_t* engine, float global_scale, float kick_scale, float snare_scale, float hat_scale) {

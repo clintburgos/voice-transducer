@@ -89,7 +89,7 @@ else ifeq ($(HAVE_ALSA),1)
   DEPS += $(ALSA_OBJ:.o=.d)
 endif
 
-.PHONY: all libdsp.a vt-offline vst3 c-example jack-host test test-dsp asan install install-dsp uninstall clean
+.PHONY: all libdsp.a vt-offline vst3 c-example jack-host bundles test test-dsp asan install install-dsp uninstall clean
 
 all: $(DEFAULT_TARGETS)
 
@@ -166,6 +166,17 @@ $(VST3_TEST): tests/test_vst3_host.cpp $(VST3_TARGET)
 $(TEST_BUILD)/test_streaming_and_cli: tests/test_streaming_and_cli.cpp $(AUDIO_BUILD)/device_registry.o $(LIBDSP_CANON)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $< $(AUDIO_BUILD)/device_registry.o $(LIBDSP_CANON) $(FRAMEWORKS) -o $@
+
+bundles:
+ifeq ($(UNAME_S),Darwin)
+	chmod +x packaging/macos/*.sh
+	./packaging/macos/build_app.sh dist/VoiceTransducer.app
+	./packaging/macos/build_au.sh dist/VoiceTransducer.component
+	./packaging/macos/build_vst3.sh dist/VoiceTransducer.vst3
+	./packaging/macos/build_pkg.sh dist
+else
+	$(MAKE) vst3 vt-offline
+endif
 
 test-dsp: $(PURE_DSP_TESTS) $(VST3_TEST) vt-offline $(BUILD_DIR)/c_api_embed
 	@set -e; \

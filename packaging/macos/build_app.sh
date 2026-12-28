@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 APP_DIR="${1:-$ROOT_DIR/dist/VoiceTransducer.app}"
 BUILD_DIR="$ROOT_DIR/build/app"
 VT_VERSION="$(sed -n 's/^#define VT_VERSION_STRING "\([^"]*\)"/\1/p' "$ROOT_DIR/src/dsp/vt_c_api.h")"
-if [[ -z "$VT_VERSION" ]]; then VT_VERSION="1.0.0"; fi
+if [[ -z "$VT_VERSION" ]]; then VT_VERSION="1.1.0"; fi
 SIGN_ID="${VT_CODESIGN_IDENTITY:--}"
 
 DSP_SRCS=(

@@ -335,7 +335,7 @@ void test_wav_io_and_c_api() {
     // 2. extern "C" ABI v2 full lifecycle, runtime setters, stems & preset metadata.
     VT_CHECK(vt_api_version() == VT_API_VERSION);
     VT_CHECK(vt_version() != nullptr);
-    VT_CHECK(std::string(vt_version()) == "1.0.0");
+    VT_CHECK(std::string(vt_version()) == "1.1.0");
     VT_CHECK(vt_preset_count() >= 15);
     VT_CHECK(vt_preset_name(0) != nullptr && vt_preset_description(0) != nullptr);
 
@@ -343,8 +343,11 @@ void test_wav_io_and_c_api() {
     vt_default_config(&ccfg);
     VT_CHECK(ccfg.struct_size == sizeof(vt_config_t));
     VT_CHECK(ccfg.sample_rate == 48000.0f);
+    VT_CHECK(std::abs(ccfg.drone_ratio - 1.5f) < 1e-5f);
     VT_CHECK(vt_apply_preset("bass-sub", &ccfg) == 1);
     VT_CHECK(ccfg.min_f0_hz == 35.0f);
+    VT_CHECK_MSG(std::abs(ccfg.perc_cooldown_ms - 28.0f) < 1e-4f,
+                 "bass-sub perc_cooldown_ms expected 28.0, got %.2f", ccfg.perc_cooldown_ms);
     VT_CHECK(vt_apply_preset("drone-only", &ccfg) == 1);
     VT_CHECK(ccfg.voice_id == static_cast<int>(vt::SynthVoice::DroneOnly));
     VT_CHECK(vt_apply_preset("vocal-coach", &ccfg) == 1);
@@ -361,6 +364,33 @@ void test_wav_io_and_c_api() {
     vt_process_block(eng, in.data(), out.data(), in.size());
     vt_stems_t st{};
     vt_process_sample_stems(eng, 0.1f, &st);
+    // Verify vt_process_block_stems parity against vt_process_sample_stems.
+    {
+        vt_engine_t* e1 = vt_create(&ccfg);
+        vt_engine_t* e2 = vt_create(&ccfg);
+        vt_set_drone_ratio(e1, 4.0f / 3.0f);
+        vt_set_drone_ratio(e2, 4.0f / 3.0f);
+        std::vector<vt_stems_t> blk(64), seq(64);
+        vt_process_block_stems(e1, in.data(), blk.data(), 64);
+        for (size_t i = 0; i < 64; ++i) vt_process_sample_stems(e2, in[i], &seq[i]);
+        for (size_t i = 0; i < 64; ++i) {
+            VT_CHECK(std::abs(blk[i].mix_l - seq[i].mix_l) < 1e-6f);
+            VT_CHECK(std::abs(blk[i].tonal_r - seq[i].tonal_r) < 1e-6f);
+            VT_CHECK(std::abs(blk[i].kick_l - seq[i].kick_l) < 1e-6f);
+        }
+        // Verify drone stays active independently of Mute T.
+        vt_set_drone(e1, 220.0f, 0.5f);
+        vt_set_tonal_mute(e1, 1);
+        float drone_pk = 0.0f;
+        for (int i = 0; i < 512; ++i) {
+            vt_stems_t ds{};
+            vt_process_sample_stems(e1, 0.0f, &ds);
+            drone_pk = std::max(drone_pk, std::abs(ds.tonal_l));
+        }
+        VT_CHECK_MSG(drone_pk > 0.05f, "Drone bus was muted by tonal_mute (pk=%.5f)", drone_pk);
+        vt_destroy(e1);
+        vt_destroy(e2);
+    }
     vt_set_bypass_mode(eng, 1);
     vt_set_bypass(eng, 1);
     // Run 8192 samples (170 ms) so both the 4 ms crossfade and SafetyMixer DC blocker tail settle.

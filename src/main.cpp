@@ -133,15 +133,15 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --in-ch <1..N|0|all>        Capture channel (default: Ch 1 on multi-ch; 0/all downmixes)\n"
        << "  --out-ch <1..N>             Start primary stereo output at 1-based channel pair (default: 1)\n"
        << "  --stems                     Aux outputs stems starting at --stem-start-ch\n"
-       << "  --stem-layout <layout>      stereo12 (default), stereo8, mono6, or compact4\n"
-       << "  --stem-start-ch <1..N>      Starting channel for stems (default: 1)\n"
+       << "  --stem-layout <layout>      stereo12 (default), stereo8, stereo6_3to8, mono6, or compact4\n"
+       << "  --stem-start-ch <1..N>      Starting channel for stems (default: 1; 3 for stereo6_3to8)\n"
        << "  --buffer <frames>           Requested AUHAL buffer frames [32..512] (default: 64)\n"
        << "  --sr <hz|auto>              Sample rate [44100|48000|88200|96000|176400|192000|auto]\n"
        << "  --follow-clock              Keep existing CoreAudio device sample rates unchanged\n"
        << "  --safe-bt-mic               Use built-in mic instead of Bluetooth HFP headset mic\n"
        << "  --require-headphones        Refuse built-in speakers output (alias: --no-speakers)\n"
        << "  --wait-for-device           Wait and retry on startup until configured devices appear\n"
-       << "  --watchdog-ms <ms>          Input-callback stall watchdog timeout [250..10000] (default: off)\n"
+       << "  --watchdog-ms <ms>          Input-callback stall watchdog [250..10000] (auto 2000 w/ wait/fail-fast)\n"
        << "  --fail-fast                 Exit non-zero (2) immediately on USB unplug or SR reset\n"
        << "  --no-reconnect              Do not attempt automatic device reconnect on disconnect\n\n"
        << "DSP, Calibration & Presets:\n"
@@ -197,7 +197,8 @@ void print_usage(std::ostream& os, const char* prog) {
        << "  --hotkeys                   Live keys (m/Space p t b v ,/. [/] -/= s/S k/K u/U l/L f/F r/R d/D {/} ?=status h=help q=quit)\n"
        << "  --ready-chime               Play brief C5 chime on initial audio engine start\n"
        << "  --profile <name>            Load ~/.config/voice-transducer/<name>.cfg\n"
-       << "  --save-profile <name>       Save current options as ~/.config/voice-transducer/<name>.cfg\n\n"
+       << "  --save-profile <name>       Save current options as ~/.config/voice-transducer/<name>.cfg\n"
+       << "  --save-only                 Exit cleanly after --save-profile without starting audio\n\n"
        << "Offline & Recording:\n"
        << "  --offline-in <in.wav>       Process WAV file offline without CoreAudio\n"
        << "  --offline-out <out.wav>     Write processed 32-bit float stereo WAV\n"
@@ -290,6 +291,7 @@ struct CliOptions {
     bool in_ch_explicit = false;
     uint32_t out_ch = 1;
     uint32_t stem_start_ch = 1;
+    bool stem_start_ch_explicit = false;
     bool stems = false;
     vt::StemLayout stem_layout = vt::StemLayout::Stereo12;
     uint32_t buffer_frames = 64;
@@ -299,12 +301,14 @@ struct CliOptions {
     bool require_headphones = false;
     bool wait_for_device = false;
     uint32_t watchdog_ms = 0;
+    bool watchdog_explicit = false;
     bool fail_fast = false;
     bool no_reconnect = false;
 
     std::string preset_name;
     std::string profile_name;
     std::string save_profile_name;
+    bool save_only = false;
     float dry_mix = 0.0f;
     bool dry_mix_explicit = false;
     float input_gain_db = 0.0f;
@@ -402,14 +406,21 @@ bool load_profile(const std::string& name, CliOptions& opts, std::string& err) {
             else if (parse_uint32_strict(v, u)) opts.in_ch = u;
         }
         else if (k == "out_ch" && parse_uint32_strict(v, u) && u >= 1) opts.out_ch = u;
-        else if (k == "stem_start_ch" && parse_uint32_strict(v, u) && u >= 1) opts.stem_start_ch = u;
+        else if (k == "stem_start_ch" && parse_uint32_strict(v, u) && u >= 1) {
+            opts.stem_start_ch = u;
+            if (u != 1) opts.stem_start_ch_explicit = true;
+        }
         else if (k == "stem_layout") {
             if (v == "mono6") opts.stem_layout = vt::StemLayout::Mono6;
             else if (v == "compact4") opts.stem_layout = vt::StemLayout::Compact4;
             else if (v == "stereo8") opts.stem_layout = vt::StemLayout::Stereo8;
+            else if (v == "stereo6_3to8") opts.stem_layout = vt::StemLayout::Stereo6_3to8;
             else opts.stem_layout = vt::StemLayout::Stereo12;
         }
-        else if (k == "watchdog_ms" && parse_uint32_strict(v, u)) opts.watchdog_ms = u;
+        else if (k == "watchdog_ms" && parse_uint32_strict(v, u)) {
+            opts.watchdog_ms = u;
+            if (u > 0) opts.watchdog_explicit = true;
+        }
         else if (k == "buffer" && parse_uint32_strict(v, u)) opts.buffer_frames = u;
         else if (k == "sr" && parse_double_strict(v, d)) opts.sample_rate = d;
         else if (k == "follow_clock") opts.follow_clock = (v == "1");
@@ -515,7 +526,7 @@ bool save_profile(const std::string& name, const CliOptions& opts, std::string& 
         << "in_ch=" << opts.in_ch << "\n"
         << "out_ch=" << opts.out_ch << "\n"
         << "stem_start_ch=" << opts.stem_start_ch << "\n"
-        << "stem_layout=" << (opts.stem_layout == vt::StemLayout::Compact4 ? "compact4" : (opts.stem_layout == vt::StemLayout::Stereo8 ? "stereo8" : (opts.stem_layout == vt::StemLayout::Mono6 ? "mono6" : "stereo12"))) << "\n"
+        << "stem_layout=" << (opts.stem_layout == vt::StemLayout::Compact4 ? "compact4" : (opts.stem_layout == vt::StemLayout::Stereo6_3to8 ? "stereo6_3to8" : (opts.stem_layout == vt::StemLayout::Stereo8 ? "stereo8" : (opts.stem_layout == vt::StemLayout::Mono6 ? "mono6" : "stereo12")))) << "\n"
         << "watchdog_ms=" << opts.watchdog_ms << "\n"
         << "buffer=" << opts.buffer_frames << "\n"
         << "sr=" << opts.sample_rate << "\n"
@@ -670,6 +681,7 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
         else if (arg == "--calibrate") { if (!parse_ranged_double("--calibrate", 0.5, 15.0, opts.calibrate_sec)) return false; }
         else if (arg == "--profile" || arg == "--preset") { std::string skip; if (!need_value(arg.c_str(), skip)) return false; }
         else if (arg == "--save-profile") { if (!need_value("--save-profile", opts.save_profile_name)) return false; }
+        else if (arg == "--save-only") opts.save_only = true;
         else if (arg == "--in") { if (!need_value("--in", opts.in_query)) return false; }
         else if (arg == "--out") { if (!need_value("--out", opts.out_query)) return false; }
         else if (arg == "--aux-out") { std::string v; if (!need_value("--aux-out", v)) return false; opts.aux_out_query = v; }
@@ -692,18 +704,19 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
             }
         }
         else if (arg == "--out-ch") { if (!parse_ranged_u32("--out-ch", 1, 127, opts.out_ch)) return false; }
-        else if (arg == "--stem-start-ch") { if (!parse_ranged_u32("--stem-start-ch", 1, 128, opts.stem_start_ch)) return false; }
+        else if (arg == "--stem-start-ch") { if (!parse_ranged_u32("--stem-start-ch", 1, 128, opts.stem_start_ch)) return false; opts.stem_start_ch_explicit = true; }
         else if (arg == "--stem-layout") {
             std::string v;
             if (!need_value("--stem-layout", v)) return false;
             if (v == "stereo12") opts.stem_layout = vt::StemLayout::Stereo12;
             else if (v == "stereo8") opts.stem_layout = vt::StemLayout::Stereo8;
+            else if (v == "stereo6_3to8") opts.stem_layout = vt::StemLayout::Stereo6_3to8;
             else if (v == "mono6") opts.stem_layout = vt::StemLayout::Mono6;
             else if (v == "compact4") opts.stem_layout = vt::StemLayout::Compact4;
-            else { err = "Invalid --stem-layout '" + v + "': expected stereo12, stereo8, mono6, or compact4"; return false; }
+            else { err = "Invalid --stem-layout '" + v + "': expected stereo12, stereo8, stereo6_3to8, mono6, or compact4"; return false; }
         }
         else if (arg == "--stems") opts.stems = true;
-        else if (arg == "--watchdog-ms") { if (!parse_ranged_u32("--watchdog-ms", 250, 10000, opts.watchdog_ms)) return false; }
+        else if (arg == "--watchdog-ms") { if (!parse_ranged_u32("--watchdog-ms", 250, 10000, opts.watchdog_ms)) return false; opts.watchdog_explicit = true; }
         else if (arg == "--buffer") { if (!parse_ranged_u32("--buffer", 32, 512, opts.buffer_frames)) return false; }
         else if (arg == "--sr") {
             std::string val;
@@ -868,6 +881,16 @@ bool parse_args(int argc, char* argv[], CliOptions& opts, std::string& err) {
     if (opts.no_primary_out && !opts.aux_out_query.has_value() && !opts.midi_only) {
         err = "Cannot use --no-primary-out without --aux-out (or pass --midi-only with --midi-out)";
         return false;
+    }
+    if (opts.save_only && opts.save_profile_name.empty()) {
+        err = "--save-only requires --save-profile <name>";
+        return false;
+    }
+    if (!opts.watchdog_explicit && (opts.wait_for_device || opts.fail_fast)) {
+        opts.watchdog_ms = 2000;
+    }
+    if (opts.stem_layout == vt::StemLayout::Stereo6_3to8 && !opts.stem_start_ch_explicit) {
+        opts.stem_start_ch = 3;
     }
     return true;
 }
@@ -1107,6 +1130,10 @@ int run_calibrate(const CliOptions& opts, const vt::AudioDeviceInfo& in_dev, con
     const float post_avg_db = vt::lin_to_db(avg_rms);
     const float post_peak_db = vt::lin_to_db(peak_max);
     const float pre_avg_db = post_avg_db - opts.input_gain_db;
+    const float impulse_ratio = (avg_rms > 1e-6f) ? (peak_max / avg_rms) : 1.0f;
+    const float ratio_term = (impulse_ratio > 4.0f) ? (1.0f + 0.08f * (impulse_ratio - 4.0f)) : 1.0f;
+    const float floor_term = (post_peak_db > -36.0f) ? (1.0f + 0.04f * (post_peak_db + 36.0f)) : 1.0f;
+    const float rec_perc_thresh = std::clamp(std::round(std::max(ratio_term, floor_term) * 20.0f) / 20.0f, 0.5f, 3.0f);
     const float rec_gate = std::clamp(std::ceil(post_peak_db + 4.0f), -80.0f, -18.0f);
     const float rec_thresh = std::clamp(std::ceil(post_avg_db + 10.0f), -70.0f, -20.0f);
     const float rec_hpf = (post_avg_db > -55.0f) ? 80.0f : 40.0f;
@@ -1114,9 +1141,13 @@ int run_calibrate(const CliOptions& opts, const vt::AudioDeviceInfo& in_dev, con
     std::cout << std::fixed << std::setprecision(1)
               << "Ambient noise (pre-gain) : avg=" << pre_avg_db << " dBFS\n"
               << "Ambient noise (post-gain): avg=" << post_avg_db << " dBFS, peak=" << post_peak_db << " dBFS\n"
+              << "Ambient impulse ratio    : " << std::setprecision(2) << impulse_ratio
+              << "x -> recommended perc-thresh=" << rec_perc_thresh << "\n"
+              << std::setprecision(1)
               << "Recommended flags (with --input-gain " << opts.input_gain_db << "):\n"
               << "  --input-gain " << opts.input_gain_db
-              << " --gate " << rec_gate << " --hpf " << rec_hpf << " --thresh " << rec_thresh << "\n"
+              << " --gate " << rec_gate << " --hpf " << rec_hpf << " --thresh " << rec_thresh
+              << " --perc-thresh " << std::setprecision(2) << rec_perc_thresh << "\n"
               << "Tip (Step 2 - Whisper / Quiet Beatbox): re-run with --preset whisper and --meter,\n"
               << "  perform softly for 2-3 s, and raise --input-gain until PK peaks near -12 to -6 dBFS\n"
               << "  (re-add " << std::showpos << opts.input_gain_db << std::noshowpos
@@ -1157,6 +1188,9 @@ int main(int argc, char* argv[]) {
         }
         std::cout << "Saved profile '" << opts.save_profile_name << "' to "
                   << profile_path(opts.save_profile_name) << "\n";
+        if (opts.save_only) {
+            return 0;
+        }
     }
     if (!opts.offline_in.empty() || !opts.offline_out.empty() || !opts.offline_stems.empty()) {
         return run_offline(opts);
@@ -1245,7 +1279,8 @@ int main(int argc, char* argv[]) {
 
     const uint32_t stem_ch_count = (opts.stem_layout == vt::StemLayout::Compact4)
                                        ? 4u
-                                       : ((opts.stem_layout == vt::StemLayout::Mono6)
+                                       : ((opts.stem_layout == vt::StemLayout::Mono6 ||
+                                           opts.stem_layout == vt::StemLayout::Stereo6_3to8)
                                               ? 6u
                                               : ((opts.stem_layout == vt::StemLayout::Stereo8) ? 8u : 12u));
     if (opts.stems && !aux_dev.has_value()) {
@@ -1515,9 +1550,12 @@ int main(int argc, char* argv[]) {
     }
 
     vt::WavStreamWriter recorder;
+    uint32_t recorder_sr = 0;
+    std::string active_record_wav = opts.record_wav;
     if (!opts.record_wav.empty()) {
         std::string rec_err;
-        if (!recorder.open(opts.record_wav, static_cast<uint32_t>(std::lround(engine.snapshot_stats().engine_sr)), rec_err)) {
+        recorder_sr = static_cast<uint32_t>(std::lround(engine.snapshot_stats().engine_sr));
+        if (!recorder.open(opts.record_wav, recorder_sr, rec_err)) {
             std::cerr << "Error: " << rec_err << "\n";
             engine.stop();
             return 1;
@@ -1826,6 +1864,27 @@ int main(int argc, char* argv[]) {
                     if (engine.start(cfg, re_err)) {
                         reconnecting = false;
                         std::cerr << "[" << timestamp_now() << "] Reconnected successfully.\n";
+                        const uint32_t new_sr = static_cast<uint32_t>(std::lround(engine.snapshot_stats().engine_sr));
+                        if (!opts.record_wav.empty() && recorder.is_open() && new_sr > 0 && new_sr != recorder_sr) {
+                            recorder.close();
+                            const std::string base = (opts.record_wav.size() > 4 &&
+                                                      opts.record_wav.substr(opts.record_wav.size() - 4) == ".wav")
+                                                         ? opts.record_wav.substr(0, opts.record_wav.size() - 4)
+                                                         : opts.record_wav;
+                            const std::string next_wav = base + "_" + std::to_string(new_sr) + "Hz.wav";
+                            std::string rec_err;
+                            if (recorder.open(next_wav, new_sr, rec_err)) {
+                                recorder_sr = new_sr;
+                                active_record_wav = next_wav;
+                                std::cerr << "[" << timestamp_now()
+                                          << "] Warning: Sample rate changed; reopened recording as '"
+                                          << next_wav << "' @ " << new_sr << " Hz.\n";
+                            } else {
+                                std::cerr << "[" << timestamp_now()
+                                          << "] Warning: Failed to reopen recording after sample-rate change: "
+                                          << rec_err << "\n";
+                            }
+                        }
                     } else {
                         std::cerr << "[" << timestamp_now() << "] Reconnect attempt failed: " << re_err << "\n";
                     }
@@ -1914,7 +1973,7 @@ int main(int argc, char* argv[]) {
               << "  Triggers (K / S / H)   : " << final_stats.kick_count << " / "
               << final_stats.snare_count << " / " << final_stats.hat_count << "\n";
     if (!opts.record_wav.empty()) {
-        std::cout << "  Recorded WAV           : " << opts.record_wav
+        std::cout << "  Recorded WAV           : " << active_record_wav
                   << " (" << recorder.frames_written() << " frames)\n";
     }
 

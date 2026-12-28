@@ -256,10 +256,11 @@ private:
 };
 
 enum class StemLayout : uint8_t {
-    Stereo12 = 0,  // 12 ch: mix L/R, kick L/R, snare L/R, hat L/R, tonal L/R, dry L/R
-    Mono6 = 1,     // 6 ch: mix, kick, snare, hat, tonal, dry
-    Compact4 = 2,  // 4 ch: kick, snare, hat, tonal (mono; fits cleanly on BlackHole 3-6)
-    Stereo8 = 3    // 8 ch: kick L/R, snare L/R, hat L/R, tonal L/R (omits mix & dry)
+    Stereo12 = 0,     // 12 ch: mix L/R, kick L/R, snare L/R, hat L/R, tonal L/R, dry L/R
+    Mono6 = 1,        // 6 ch: mix, kick, snare, hat, tonal, dry
+    Compact4 = 2,     // 4 ch: kick, snare, hat, tonal (mono; fits cleanly on BlackHole 3-6)
+    Stereo8 = 3,      // 8 ch: kick L/R, snare L/R, hat L/R, tonal L/R (omits mix & dry)
+    Stereo6_3to8 = 4  // 6 ch: kick L/R, (snare+hat) L/R, tonal L/R (defaults to BlackHole ch 3-8)
 };
 
 struct AuhalConfig {

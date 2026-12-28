@@ -38,6 +38,7 @@ public:
     void set_breath_gain(float gain) noexcept;
     void set_breath_bypass(bool bypass) noexcept;
     void set_drone(float drone_hz, float drone_level, float drone_ratio = 1.5f) noexcept;
+    void set_drone_ratio(float drone_ratio) noexcept;
     void set_noise_gate_db(float gate_db) noexcept;
     void set_wind_hpf_hz(float hpf_hz) noexcept;
     void set_perc_thresh(float global_scale, float kick_scale, float snare_scale, float hat_scale) noexcept;

@@ -160,6 +160,11 @@ void TransducerEngine::set_drone(float drone_hz, float drone_level, float drone_
     tonal_synth_.set_drone(cfg_.drone_hz, cfg_.drone_level, cfg_.drone_ratio);
 }
 
+void TransducerEngine::set_drone_ratio(float drone_ratio) noexcept {
+    cfg_.drone_ratio = std::isfinite(drone_ratio) ? clampf(drone_ratio, 1.0f, 2.0f) : 1.5f;
+    tonal_synth_.set_drone(cfg_.drone_hz, cfg_.drone_level, cfg_.drone_ratio);
+}
+
 void TransducerEngine::set_noise_gate_db(float gate_db) noexcept {
     cfg_.noise_gate_db = std::isfinite(gate_db) ? gate_db : -96.0f;
     gate_lin_thresh_ = (std::isfinite(cfg_.noise_gate_db) && cfg_.noise_gate_db > -90.0f)
@@ -306,10 +311,16 @@ StereoSample TransducerEngine::process_sample_stems(float x, StemOutputs& stems)
 
     StereoSample tonal_out{};
     if (!cfg_.perc_only && !cfg_.tonal_mute) {
-        tonal_out = tonal_synth_.process_sample(last_tonal_);
+        tonal_out = tonal_synth_.process_sample(last_tonal_, false);
         const float tl = tonal_level_cur_ * bypass_wet_gain_;
         tonal_out.l *= tl;
         tonal_out.r *= tl;
+    }
+    // Keep reference drone independent of Mute T (and tonal_level) so practice drones stay audible.
+    if (!cfg_.perc_only && cfg_.drone_hz > 0.0f && cfg_.drone_level > 0.0f) {
+        const float drone_s = tonal_synth_.process_drone_sample() * bypass_wet_gain_;
+        tonal_out.l += drone_s;
+        tonal_out.r += drone_s;
     }
 
     const float eff_dry_mix = (cfg_.bypass_mode == BypassMode::Dry)

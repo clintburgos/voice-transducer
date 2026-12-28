@@ -171,11 +171,44 @@ struct DynLib {
     ~DynLib() { close(); }
 };
 
+class MockEventList final : public IEventList {
+public:
+    tresult VT_VST3_CALL queryInterface(const TUID _iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
+        if (uid_equal(_iid, kIidFUnknown.bytes) || uid_equal(_iid, kIidIEventList.bytes)) {
+            ++refs_;
+            *obj = static_cast<IEventList*>(this);
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 VT_VST3_CALL addRef() override { return ++refs_; }
+    uint32 VT_VST3_CALL release() override { return --refs_; }
+    int32 VT_VST3_CALL getEventCount() override { return static_cast<int32>(events_.size()); }
+    tresult VT_VST3_CALL getEvent(int32 index, Event& e) override {
+        if (index < 0 || static_cast<size_t>(index) >= events_.size()) return kInvalidArgument;
+        e = events_[static_cast<size_t>(index)];
+        return kResultOk;
+    }
+    tresult VT_VST3_CALL addEvent(Event& e) override {
+        events_.push_back(e);
+        return kResultOk;
+    }
+    void clear() { events_.clear(); }
+    const std::vector<Event>& events() const { return events_; }
+
+private:
+    uint32 refs_ = 1;
+    std::vector<Event> events_;
+};
+
 void render_block_6out(IAudioProcessor* proc, const std::vector<float>& in_mono,
                        std::vector<std::vector<float>>& out_mix_l,
                        std::vector<std::vector<float>>& out_kick_l,
                        std::vector<std::vector<float>>& out_tonal_l,
-                       double sr, int32 block_size) {
+                       double sr, int32 block_size,
+                       std::vector<Event>* captured_events = nullptr) {
     const int32 total = static_cast<int32>(in_mono.size());
     out_mix_l.assign(1, std::vector<float>(total, 0.0f));
     out_kick_l.assign(1, std::vector<float>(total, 0.0f));
@@ -208,6 +241,7 @@ void render_block_6out(IAudioProcessor* proc, const std::vector<float>& in_mono,
             in_l[i] = in_mono[pos + i];
             in_r[i] = in_mono[pos + i];
         }
+        MockEventList ev_list;
         ProcessData pd{};
         pd.processMode = kRealtime;
         pd.symbolicSampleSize = kSample32;
@@ -216,7 +250,16 @@ void render_block_6out(IAudioProcessor* proc, const std::vector<float>& in_mono,
         pd.numOutputs = 6;
         pd.inputs = &in_bus;
         pd.outputs = out_buses;
+        pd.outputEvents = &ev_list;
         VT_CHECK(proc->process(pd) == kResultOk);
+        if (captured_events) {
+            for (const auto& ev : ev_list.events()) {
+                VT_CHECK(ev.sampleOffset >= 0 && ev.sampleOffset < n);
+                Event abs_ev = ev;
+                abs_ev.sampleOffset += pos;
+                captured_events->push_back(abs_ev);
+            }
+        }
         for (int32 i = 0; i < n; ++i) {
             for (int b = 0; b < 6; ++b) {
                 VT_CHECK(std::isfinite(out_l[b][i]) && std::abs(out_l[b][i]) <= 1.0001f);
@@ -272,7 +315,7 @@ int main(int argc, char* argv[]) {
     VT_CHECK(factory->queryInterface(kIidIPluginFactory2.bytes, reinterpret_cast<void**>(&factory2)) == kResultOk);
     PClassInfo2 cinfo2{};
     VT_CHECK(factory2->getClassInfo2(0, &cinfo2) == kResultOk);
-    VT_CHECK_MSG(std::strcmp(cinfo2.version, "1.0.0") == 0, "Expected VST3 version 1.0.0, got '%s'", cinfo2.version);
+    VT_CHECK_MSG(std::strcmp(cinfo2.version, "1.1.0") == 0, "Expected VST3 version 1.1.0, got '%s'", cinfo2.version);
     factory2->release();
 
     IComponent* comp = nullptr;
@@ -283,6 +326,12 @@ int main(int argc, char* argv[]) {
 
     VT_CHECK(comp->getBusCount(kMediaAudio, kBusInput) == 1);
     VT_CHECK(comp->getBusCount(kMediaAudio, kBusOutput) == 6);
+    VT_CHECK(comp->getBusCount(kMediaEvent, kBusInput) == 0);
+    VT_CHECK(comp->getBusCount(kMediaEvent, kBusOutput) == 1);
+    BusInfo ev_bi{};
+    VT_CHECK(comp->getBusInfo(kMediaEvent, kBusOutput, 0, ev_bi) == kResultOk);
+    VT_CHECK(ev_bi.mediaType == kMediaEvent && ev_bi.channelCount == 16);
+    VT_CHECK(comp->activateBus(kMediaEvent, kBusOutput, 0, 1) == kResultOk);
     for (int32 b = 0; b < 6; ++b) {
         BusInfo bi{};
         VT_CHECK(comp->getBusInfo(kMediaAudio, kBusOutput, b, bi) == kResultOk);
@@ -389,7 +438,8 @@ int main(int argc, char* argv[]) {
         for (size_t i = 1024; i < n; ++i) sig_alt[i] = -sig_alt[i];
 
         std::vector<std::vector<float>> mix1, kick1, ton1, mix2, kick2, ton2;
-        render_block_6out(proc, sig, mix1, kick1, ton1, sr, 64);
+        std::vector<Event> events1;
+        render_block_6out(proc, sig, mix1, kick1, ton1, sr, 64, &events1);
         render_block_6out(proc, sig_alt, mix2, kick2, ton2, sr, 64);
 
         VT_CHECK_MSG(std::memcmp(mix1[0].data(), mix2[0].data(), 1024 * sizeof(float)) == 0,
@@ -397,7 +447,16 @@ int main(int argc, char* argv[]) {
         float kick_pk = 0.0f;
         for (float v : kick1[0]) kick_pk = std::max(kick_pk, std::abs(v));
         VT_CHECK_MSG(kick_pk > 0.05f, "VST3 Kick output bus silent at %.0f Hz (pk=%.4f)", sr, kick_pk);
-        std::printf("  [VST3 %.0f Hz] 6-bus OK, kick_pk=%.3f, prefix-invariant\n", sr, kick_pk);
+        bool saw_kick_on = false;
+        bool saw_kick_off = false;
+        for (const auto& ev : events1) {
+            if (ev.type == kNoteOnEvent && ev.noteOn.pitch == 36 && ev.noteOn.velocity > 0.0f) saw_kick_on = true;
+            if (ev.type == kNoteOffEvent && ev.noteOff.pitch == 36) saw_kick_off = true;
+        }
+        VT_CHECK_MSG(saw_kick_on, "VST3 MIDI output bus did not emit NoteOn(36) for kick at %.0f Hz", sr);
+        VT_CHECK_MSG(saw_kick_off, "VST3 MIDI output bus did not emit NoteOff(36) for kick at %.0f Hz", sr);
+        std::printf("  [VST3 %.0f Hz] 6-bus + MIDI out OK, kick_pk=%.3f, events=%zu (on=%d off=%d), prefix-invariant\n",
+                    sr, kick_pk, events1.size(), saw_kick_on ? 1 : 0, saw_kick_off ? 1 : 0);
     }
 
     VT_CHECK(comp->setActive(0) == kResultOk);

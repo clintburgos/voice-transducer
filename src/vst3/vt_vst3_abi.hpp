@@ -1,6 +1,7 @@
 #pragma once
 // Declares the minimal zero-dependency MIT-licensed VST 3.7 C++/COM ABI structs, IIDs, and pure-virtual interfaces.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -142,6 +143,51 @@ inline constexpr TUIDWrap kIidIEditController = make_uid(0xDCD7BBE3u, 0x7742448D
 inline constexpr TUIDWrap kIidIBStream = make_uid(0xC3BF6EA2u, 0x30994752u, 0x9B6BF990u, 0x1EE33E9Bu);
 inline constexpr TUIDWrap kIidIParamValueQueue = make_uid(0x01263A18u, 0xED074F6Fu, 0x98C9D356u, 0x4686F9BAu);
 inline constexpr TUIDWrap kIidIParameterChanges = make_uid(0xA4779663u, 0x0BB64A56u, 0xB44384A8u, 0x466FEB9Du);
+inline constexpr TUIDWrap kIidIEventList = make_uid(0x3A2C4214u, 0x346349FEu, 0xB2C4F397u, 0xB9695A44u);
+
+using int16 = int16_t;
+using uint16 = uint16_t;
+using uint8 = uint8_t;
+
+inline constexpr uint16 kEventIsLive = 1u << 0;
+inline constexpr uint16 kNoteOnEvent = 0u;
+inline constexpr uint16 kNoteOffEvent = 1u;
+
+struct NoteOnEvent {
+    int16 channel;
+    int16 pitch;
+    float tuning;
+    float velocity;
+    int32 length;
+    int32 noteId;
+};
+
+struct NoteOffEvent {
+    int16 channel;
+    int16 pitch;
+    float velocity;
+    int32 noteId;
+    float tuning;
+};
+
+struct DataEvent {
+    uint32 size;
+    uint32 type;
+    const uint8* bytes;
+};
+
+struct Event {
+    int32 busIndex;
+    int32 sampleOffset;
+    double ppqPosition;
+    uint16 flags;
+    uint16 type;
+    union {
+        NoteOnEvent noteOn;
+        NoteOffEvent noteOff;
+        DataEvent data;
+    };
+};
 
 // Unique class ID for Voice Transducer VST3 (SingleComponentEffect).
 inline constexpr TUIDWrap kVtComponentCid = make_uid(0x56545244u, 0x436C4275u, 0x9F21A0E4u, 0x31000001u);
@@ -244,6 +290,13 @@ public:
     virtual IParamValueQueue* VT_VST3_CALL addParameterData(const ParamID& id, int32& index) = 0;
 };
 
+class IEventList : public FUnknown {
+public:
+    virtual int32 VT_VST3_CALL getEventCount() = 0;
+    virtual tresult VT_VST3_CALL getEvent(int32 index, Event& e) = 0;
+    virtual tresult VT_VST3_CALL addEvent(Event& e) = 0;
+};
+
 struct ProcessData {
     int32 processMode;
     int32 symbolicSampleSize;
@@ -254,8 +307,8 @@ struct ProcessData {
     AudioBusBuffers* outputs;
     IParameterChanges* inputParameterChanges;
     IParameterChanges* outputParameterChanges;
-    void* inputEvents;
-    void* outputEvents;
+    IEventList* inputEvents;
+    IEventList* outputEvents;
     void* processContext;
 };
 
@@ -323,5 +376,7 @@ public:
 
 static_assert(sizeof(TUID) == 16, "TUID must be 16 bytes");
 static_assert(sizeof(String128) == 256, "String128 must be 256 bytes");
+static_assert(sizeof(void*) != 8 || sizeof(Event) == 48, "VST3 64-bit Event must be 48 bytes");
+static_assert(sizeof(void*) != 8 || offsetof(Event, noteOn) == 24, "VST3 64-bit Event.noteOn offset must be 24");
 
 }  // namespace vt::vst3

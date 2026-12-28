@@ -6,14 +6,14 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 COMP_DIR="${1:-$ROOT_DIR/dist/VoiceTransducer.component}"
 BUILD_DIR="$ROOT_DIR/build/au"
 VT_VERSION="$(sed -n 's/^#define VT_VERSION_STRING "\([^"]*\)"/\1/p' "$ROOT_DIR/src/dsp/vt_c_api.h")"
-if [[ -z "$VT_VERSION" ]]; then VT_VERSION="1.0.0"; fi
+if [[ -z "$VT_VERSION" ]]; then VT_VERSION="1.1.0"; fi
 SIGN_ID="${VT_CODESIGN_IDENTITY:--}"
 IFS=. read -r VT_MAJ VT_MIN VT_PAT <<< "$VT_VERSION"
 if [[ "${VT_MAJ:-0}" -eq 0 ]]; then
     # Pre-1.0 AudioComponent convention in this repo: 0.3.0 -> 0x030000, 0.4.0 -> 0x040000.
     VT_VER_INT=$(( (${VT_MIN:-0} << 16) | (${VT_PAT:-0} << 8) ))
 else
-    # Keep AudioComponent integer version strictly monotonic above 0x040000 (1.0.0 -> 0x01000000 = 16777216).
+    # Keep AudioComponent integer version strictly monotonic (1.0.0 -> 0x01000000, 1.1.0 -> 0x01010000 = 16842752).
     VT_VER_INT=$(( (${VT_MAJ:-1} << 24) | (${VT_MIN:-0} << 16) | (${VT_PAT:-0} << 8) ))
 fi
 

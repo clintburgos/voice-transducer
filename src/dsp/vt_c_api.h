@@ -20,7 +20,7 @@
 #endif
 
 #define VT_API_VERSION 2
-#define VT_VERSION_STRING "1.0.0"
+#define VT_VERSION_STRING "1.1.0"
 
 #ifdef __cplusplus
 extern "C" {
@@ -68,6 +68,7 @@ typedef struct vt_config {
     int bypass_mode;            /* 0=Dry (post-gain/gate), 1=MuteWet */
     int perc_mute;
     int tonal_mute;
+    float drone_ratio;          /* Companion drone interval ratio (1.5=Sa/Pa, 4/3=Sa/Ma); appended for ABI safety */
 } vt_config_t;
 
 typedef struct vt_features {
@@ -120,6 +121,7 @@ VT_API void vt_reset(vt_engine_t* engine);
 
 VT_API void vt_process_sample(vt_engine_t* engine, float mono_in, float* out_l, float* out_r);
 VT_API void vt_process_sample_stems(vt_engine_t* engine, float mono_in, vt_stems_t* stems);
+VT_API void vt_process_block_stems(vt_engine_t* engine, const float* mono_in, vt_stems_t* stems_out, size_t frames);
 VT_API void vt_process_block(vt_engine_t* engine, const float* mono_in, float* stereo_interleaved_out, size_t frames);
 
 /* Runtime setters (safe to call between blocks on the audio thread; no heap allocations). */
@@ -138,6 +140,7 @@ VT_API void vt_set_formant_shift(vt_engine_t* engine, float ratio);
 VT_API void vt_set_resonator_q_scale(vt_engine_t* engine, float q_scale);
 VT_API void vt_set_breath_bypass(vt_engine_t* engine, int enabled);
 VT_API void vt_set_drone(vt_engine_t* engine, float drone_hz, float drone_level);
+VT_API void vt_set_drone_ratio(vt_engine_t* engine, float drone_ratio);
 VT_API void vt_set_perc_thresh(vt_engine_t* engine, float global_scale, float kick_scale, float snare_scale, float hat_scale);
 VT_API void vt_set_drum_tuning(vt_engine_t* engine, float kick_hz, float kick_decay_ms, float snare_hz, float snare_decay_ms, float hat_decay_ms);
 

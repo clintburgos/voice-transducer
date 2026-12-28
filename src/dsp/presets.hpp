@@ -143,7 +143,7 @@ inline bool apply_preset(const std::string& name, EngineConfig& cfg) {
         cfg.kick_freq_hz = 40.0f;
         cfg.kick_decay_ms = 200.0f;
         cfg.kick_thresh_scale = 1.25f;  // Reduce false kicks from lip rolls
-        cfg.perc_cooldown_ms = 55.0f;
+        cfg.perc_cooldown_ms = 28.0f;
         cfg.voicing_d_prime_exit = 0.42f;
         return true;
     }

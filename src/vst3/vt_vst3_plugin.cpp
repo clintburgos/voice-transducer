@@ -220,14 +220,27 @@ public:
     tresult VT_VST3_CALL setIoMode(int32 /*mode*/) override { return kResultOk; }
 
     int32 VT_VST3_CALL getBusCount(int32 type, int32 dir) override {
-        if (type != kMediaAudio) return 0;
-        if (dir == kBusInput) return 1;
-        if (dir == kBusOutput) return kNumOutBuses;
+        if (type == kMediaAudio) {
+            if (dir == kBusInput) return 1;
+            if (dir == kBusOutput) return kNumOutBuses;
+        } else if (type == kMediaEvent) {
+            if (dir == kBusOutput) return 1;
+        }
         return 0;
     }
 
     tresult VT_VST3_CALL getBusInfo(int32 type, int32 dir, int32 index, BusInfo& bus) override {
         std::memset(&bus, 0, sizeof(bus));
+        if (type == kMediaEvent) {
+            if (dir != kBusOutput || index != 0) return kInvalidArgument;
+            bus.mediaType = kMediaEvent;
+            bus.direction = kBusOutput;
+            bus.channelCount = 16;
+            bus.busType = kBusMain;
+            bus.flags = kBusDefaultActive;
+            copy_utf16(bus.name, "MIDI Out");
+            return kResultOk;
+        }
         if (type != kMediaAudio) return kInvalidArgument;
         bus.mediaType = kMediaAudio;
         bus.direction = dir;
@@ -257,6 +270,11 @@ public:
     }
 
     tresult VT_VST3_CALL activateBus(int32 type, int32 dir, int32 index, TBool state) override {
+        if (type == kMediaEvent) {
+            if (dir != kBusOutput || index != 0) return kInvalidArgument;
+            event_out_bus_active_ = (state != 0);
+            return kResultOk;
+        }
         if (type != kMediaAudio) return kInvalidArgument;
         if (dir == kBusInput) {
             if (index != 0) return kInvalidArgument;
@@ -368,7 +386,12 @@ public:
 
     tresult VT_VST3_CALL setProcessing(TBool state) override {
         processing_ = (state != 0);
-        if (processing_) engine_.reset();
+        if (processing_) {
+            engine_.reset();
+            kick_off_rem_ = 0;
+            snare_off_rem_ = 0;
+            hat_off_rem_ = 0;
+        }
         return kResultOk;
     }
 
@@ -409,7 +432,44 @@ public:
             }
         };
 
+        const int32 drum_gate_frames = std::max<int32>(1, static_cast<int32>(std::lround(0.030 * sample_rate_)));
+        auto emit_note_on = [&](int16 pitch, float vel, int32 offset) noexcept {
+            if (!event_out_bus_active_ || !data.outputEvents) return;
+            Event ev{};
+            ev.busIndex = 0;
+            ev.sampleOffset = offset;
+            ev.ppqPosition = 0.0;
+            ev.flags = kEventIsLive;
+            ev.type = kNoteOnEvent;
+            ev.noteOn.channel = 0;
+            ev.noteOn.pitch = pitch;
+            ev.noteOn.tuning = 0.0f;
+            ev.noteOn.velocity = std::clamp(vel, 0.05f, 1.0f);
+            ev.noteOn.length = drum_gate_frames;
+            ev.noteOn.noteId = -1;
+            (void)data.outputEvents->addEvent(ev);
+        };
+        auto emit_note_off = [&](int16 pitch, int32 offset) noexcept {
+            if (!event_out_bus_active_ || !data.outputEvents) return;
+            Event ev{};
+            ev.busIndex = 0;
+            ev.sampleOffset = offset;
+            ev.ppqPosition = 0.0;
+            ev.flags = kEventIsLive;
+            ev.type = kNoteOffEvent;
+            ev.noteOff.channel = 0;
+            ev.noteOff.pitch = pitch;
+            ev.noteOff.velocity = 0.0f;
+            ev.noteOff.noteId = -1;
+            ev.noteOff.tuning = 0.0f;
+            (void)data.outputEvents->addEvent(ev);
+        };
+
         for (int32 i = 0; i < data.numSamples; ++i) {
+            if (kick_off_rem_ > 0 && --kick_off_rem_ == 0) emit_note_off(36, i);
+            if (snare_off_rem_ > 0 && --snare_off_rem_ == 0) emit_note_off(38, i);
+            if (hat_off_rem_ > 0 && --hat_off_rem_ == 0) emit_note_off(42, i);
+
             float mono = 0.0f;
             if (in0) {
                 mono = in1 ? (0.5f * (in0[i] + in1[i])) : in0[i];
@@ -422,6 +482,23 @@ public:
             write_bus(3, st.hat, i);
             write_bus(4, st.tonal, i);
             write_bus(5, st.dry, i);
+
+            const auto& pf = engine_.last_percussion();
+            if (pf.triggered) {
+                if (pf.drum == vt::DrumClass::Kick) {
+                    if (kick_off_rem_ > 0) emit_note_off(36, i);
+                    emit_note_on(36, pf.velocity, i);
+                    kick_off_rem_ = drum_gate_frames;
+                } else if (pf.drum == vt::DrumClass::Snare) {
+                    if (snare_off_rem_ > 0) emit_note_off(38, i);
+                    emit_note_on(38, pf.velocity, i);
+                    snare_off_rem_ = drum_gate_frames;
+                } else if (pf.drum == vt::DrumClass::HiHat) {
+                    if (hat_off_rem_ > 0) emit_note_off(42, i);
+                    emit_note_on(42, pf.velocity, i);
+                    hat_off_rem_ = drum_gate_frames;
+                }
+            }
         }
 
         if (data.outputs) {
@@ -638,6 +715,10 @@ private:
     };
     bool in_bus_active_ = true;
     bool out_bus_active_[kNumOutBuses] = {true, true, true, true, true, true};
+    bool event_out_bus_active_ = true;
+    int32 kick_off_rem_ = 0;
+    int32 snare_off_rem_ = 0;
+    int32 hat_off_rem_ = 0;
     bool initialized_ = false;
     bool active_ = false;
     bool processing_ = false;

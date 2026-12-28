@@ -114,7 +114,26 @@ void TonalSynth::reset() noexcept {
     svf_f2_.reset();
 }
 
-StereoSample TonalSynth::process_sample(const TonalFeatures& feat) noexcept {
+float TonalSynth::process_drone_sample() noexcept {
+    if (drone_hz_ <= 0.0f || drone_level_ <= 0.0f) {
+        return 0.0f;
+    }
+    drone_phase_ += clampf(drone_hz_ / sample_rate_, 0.0f, 0.42f);
+    if (drone_phase_ >= 1.0f) {
+        drone_phase_ -= 1.0f;
+    }
+    drone_fifth_phase_ += clampf((drone_ratio_ * drone_hz_) / sample_rate_, 0.0f, 0.42f);
+    if (drone_fifth_phase_ >= 1.0f) {
+        drone_fifth_phase_ -= 1.0f;
+    }
+    const float sa = std::sin(kTwoPi * drone_phase_) + 0.25f * std::sin(kTwoPi * 2.0f * drone_phase_);
+    const float pa = 0.55f * std::sin(kTwoPi * drone_fifth_phase_);
+    float out = (sa + pa) * (0.35f * drone_level_);
+    flush_denormal(out);
+    return out;
+}
+
+StereoSample TonalSynth::process_sample(const TonalFeatures& feat, bool include_drone) noexcept {
     const float f0 = std::isfinite(feat.f0_hz) ? clampf(feat.f0_hz, 25.0f, 0.42f * sample_rate_) : 110.0f;
     const float raw_env = std::isfinite(feat.env) ? clampf(feat.env, 0.0f, 1.0f) : 0.0f;
     const float env_target = feat.voiced ? raw_env : 0.0f;
@@ -209,19 +228,9 @@ StereoSample TonalSynth::process_sample(const TonalFeatures& feat) noexcept {
     // Subtle mono-compatible stereo formant spread: 0.5*(L+R) == center.
     const float side = (0.08f * (bp2 - bp1) + 0.04f * (breath * amp_env_)) * accent_gain;
 
-    // 4. Optional continuous Sa/Pa tonic drone (root + pure fifth).
-    if (drone_hz_ > 0.0f && drone_level_ > 0.0f) {
-        drone_phase_ += clampf(drone_hz_ / sample_rate_, 0.0f, 0.42f);
-        if (drone_phase_ >= 1.0f) {
-            drone_phase_ -= 1.0f;
-        }
-        drone_fifth_phase_ += clampf((drone_ratio_ * drone_hz_) / sample_rate_, 0.0f, 0.42f);
-        if (drone_fifth_phase_ >= 1.0f) {
-            drone_fifth_phase_ -= 1.0f;
-        }
-        const float sa = std::sin(kTwoPi * drone_phase_) + 0.25f * std::sin(kTwoPi * 2.0f * drone_phase_);
-        const float pa = 0.55f * std::sin(kTwoPi * drone_fifth_phase_);
-        center += (sa + pa) * (0.35f * drone_level_);
+    // 4. Optional continuous Sa/Pa tonic drone (root + companion interval).
+    if (include_drone) {
+        center += process_drone_sample();
     }
 
     float out_l = center + side;

@@ -27,7 +27,8 @@ public:
     void set_sub_level(float sub_level) noexcept;
     void set_drone(float drone_hz, float drone_level, float drone_ratio = 1.5f) noexcept;
     void reset() noexcept;
-    StereoSample process_sample(const TonalFeatures& feat) noexcept;
+    float process_drone_sample() noexcept;
+    StereoSample process_sample(const TonalFeatures& feat, bool include_drone = true) noexcept;
 
 private:
     struct BiquadHpf {

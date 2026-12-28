@@ -38,7 +38,7 @@ typedef struct vt_host_start_opts {
     uint32_t buffer_frames;        /* 32..512 */
     double sample_rate;            /* 0 = follow clock */
     int stems_mode;
-    int stem_layout;               /* 0=stereo12, 1=mono6, 2=compact4, 3=stereo8 */
+    int stem_layout;               /* 0=stereo12, 1=mono6, 2=compact4, 3=stereo8, 4=stereo6_3to8 */
     uint32_t stem_start_ch_1based; /* 1..N */
     int require_headphones;
     int start_bypassed;
@@ -47,6 +47,12 @@ typedef struct vt_host_start_opts {
     const char* midi_out_target;   /* NULL/empty = off, "virtual" or substr */
     const char* midi_in_target;    /* NULL/empty = off, "all" or substr */
     uint32_t midi_in_ch;           /* 0=all, 1..16 */
+    uint32_t midi_drum_ch;         /* 1..16 (0=default 1) */
+    uint32_t midi_tonal_ch;        /* 1..16 (0=default 1) */
+    uint32_t midi_kick_note;       /* 1..127 (0=default 36) */
+    uint32_t midi_snare_note;      /* 1..127 (0=default 38) */
+    uint32_t midi_hat_note;        /* 1..127 (0=default 42) */
+    float midi_retrigger_st;       /* 0.5..12.0 (0=default 2.0) */
     uint32_t bypass_cc;            /* 0..127 (default 64) */
     int bypass_cc_toggle;          /* 1=toggle, 0=hold */
     uint32_t bypass_note;          /* >=128=off, 0..127=Note-On footswitch toggle */
@@ -146,6 +152,12 @@ typedef struct vt_profile_state {
     int require_headphones;
     int start_bypassed;
     uint32_t midi_in_ch;
+    uint32_t midi_drum_ch;
+    uint32_t midi_tonal_ch;
+    uint32_t midi_kick_note;
+    uint32_t midi_snare_note;
+    uint32_t midi_hat_note;
+    float midi_retrigger_st;
     uint32_t bypass_cc;
     int bypass_cc_toggle;
     uint32_t bypass_note;
@@ -222,6 +234,7 @@ int vt_host_calibrate_room(uint32_t in_device_id,
                            float* out_gate_db,
                            float* out_hpf_hz,
                            float* out_thresh_db,
+                           float* out_perc_thresh,
                            char* err_buf,
                            size_t err_cap);
 

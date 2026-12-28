@@ -1055,7 +1055,8 @@ OSStatus AuhalEngine::handle_output(OutputStream& stream,
             const uint32_t s0 = stream.start_ch_0based;
             const uint32_t span = (stream.stem_layout == StemLayout::Compact4)
                                       ? 4u
-                                      : ((stream.stem_layout == StemLayout::Mono6)
+                                      : ((stream.stem_layout == StemLayout::Mono6 ||
+                                          stream.stem_layout == StemLayout::Stereo6_3to8)
                                              ? 6u
                                              : ((stream.stem_layout == StemLayout::Stereo8) ? 8u : 12u));
             auto pack_vals = [&](const StemOutputs& st, float vals[12]) noexcept {
@@ -1064,6 +1065,11 @@ OSStatus AuhalEngine::handle_output(OutputStream& stream,
                     vals[1] = 0.5f * (st.snare.l + st.snare.r);
                     vals[2] = 0.5f * (st.hat.l + st.hat.r);
                     vals[3] = 0.5f * (st.tonal.l + st.tonal.r);
+                } else if (stream.stem_layout == StemLayout::Stereo6_3to8) {
+                    vals[0] = st.kick.l;  vals[1] = st.kick.r;
+                    vals[2] = std::clamp(st.snare.l + st.hat.l, -1.0f, 1.0f);
+                    vals[3] = std::clamp(st.snare.r + st.hat.r, -1.0f, 1.0f);
+                    vals[4] = st.tonal.l; vals[5] = st.tonal.r;
                 } else if (stream.stem_layout == StemLayout::Stereo8) {
                     vals[0] = st.kick.l;  vals[1] = st.kick.r;
                     vals[2] = st.snare.l; vals[3] = st.snare.r;

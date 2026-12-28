@@ -18,9 +18,11 @@ make clean && make all test && make asan
 # Linux (portable DSP + vt-offline + ASan/UBSan)
 make CXX=g++ libdsp.a vt-offline c-example test-dsp asan
 
-# macOS native app, AudioUnit v2, validation, and installer
+# macOS native app, AudioUnit v2, VST3, validation, and installer
 ./packaging/macos/build_app.sh
 ./packaging/macos/build_au.sh
+./packaging/macos/build_vst3.sh
+./build/tests/test_vst3_host dist/VoiceTransducer.vst3/Contents/MacOS/VoiceTransducer
 cp -R dist/VoiceTransducer.component ~/Library/Audio/Plug-Ins/Components/
 auval -v aufx VTrd ClBu
 ./packaging/macos/build_pkg.sh
